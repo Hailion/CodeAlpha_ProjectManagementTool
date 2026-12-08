@@ -1,0 +1,51 @@
+package database
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func Connect(ctx context.Context) (*pgxpool.Pool, error) {
+	host := os.Getenv("DB_HOST")
+	port := os.Getenv("DB_PORT")
+	user := os.Getenv("DB_USER")
+	password := os.Getenv("DB_PASSWORD")
+	name := os.Getenv("DB_NAME")
+	sslmode := os.Getenv("DB_SSLMODE")
+
+	if host == "" || port == "" || user == "" || password == "" || name == "" {
+		return nil, fmt.Errorf("missing required database environment variables")
+	}
+
+	if sslmode == "" {
+		sslmode = "disable"
+	}
+
+	dsn := url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(user, password),
+		Host:   net.JoinHostPort(host, port),
+		Path:   "/" + name,
+	}
+
+	query := dsn.Query()
+	query.Set("sslmode", sslmode)
+	dsn.RawQuery = query.Encode()
+
+	pool, err := pgxpool.New(ctx, dsn.String())
+	if err != nil {
+		return nil, fmt.Errorf("create PostgreSQL connection pool: %w", err)
+	}
+
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("connect to PostgreSQL: %w", err)
+	}
+
+	return pool, nil
+}
