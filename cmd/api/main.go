@@ -10,7 +10,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
 
+	"github.com/hailion/codealpha-project-management-tool/internal/auth"
 	"github.com/hailion/codealpha-project-management-tool/internal/database"
+	"github.com/hailion/codealpha-project-management-tool/internal/users"
 )
 
 func main() {
@@ -30,6 +32,12 @@ func main() {
 	log.Println("PostgreSQL connection established")
 
 	router := gin.Default()
+	userRepository := users.NewRepository(db)
+	userService := users.NewService(userRepository)
+	authHandler := auth.NewHandler(userService)
+
+	api := router.Group("/api/v1")
+	api.POST("/auth/register", authHandler.Register)
 
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
