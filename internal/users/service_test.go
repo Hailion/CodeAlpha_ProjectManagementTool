@@ -3,6 +3,7 @@ package users
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -48,7 +49,7 @@ func TestRegisterSuccess(t *testing.T) {
 		"  Haileamlak ",
 		"Gashaw",
 		" HAILE@example.com ",
-		"SecurePass123",
+		"Correct-Horse-Battery!",
 	)
 
 	if err != nil {
@@ -56,20 +57,26 @@ func TestRegisterSuccess(t *testing.T) {
 	}
 
 	if user.FirstName != "Haileamlak" {
-		t.Errorf("expected trimmed first name, got %q", user.FirstName)
+		t.Errorf(
+			"expected trimmed first name, got %q",
+			user.FirstName,
+		)
 	}
 
 	if user.Email != "haile@example.com" {
-		t.Errorf("expected normalized email, got %q", user.Email)
+		t.Errorf(
+			"expected normalized email, got %q",
+			user.Email,
+		)
 	}
 
-	if user.PasswordHash == "SecurePass123" {
+	if user.PasswordHash == "Correct-Horse-Battery!" {
 		t.Error("password must not be stored as plain text")
 	}
 
 	if err := bcrypt.CompareHashAndPassword(
 		[]byte(user.PasswordHash),
-		[]byte("SecurePass123"),
+		[]byte("Correct-Horse-Battery!"),
 	); err != nil {
 		t.Error("password hash does not match original password")
 	}
@@ -92,14 +99,14 @@ func TestRegisterRejectsInvalidInput(t *testing.T) {
 			firstName: "",
 			lastName:  "Gashaw",
 			email:     "haile@example.com",
-			password:  "SecurePass123",
+			password:  "Correct-Horse-Battery!",
 		},
 		{
 			name:      "invalid email",
 			firstName: "Haileamlak",
 			lastName:  "Gashaw",
 			email:     "invalid-email",
-			password:  "SecurePass123",
+			password:  "Correct-Horse-Battery!",
 		},
 		{
 			name:      "short password",
@@ -130,6 +137,86 @@ func TestRegisterRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestRegisterPasswordBoundaries(t *testing.T) {
+	tests := []struct {
+		name     string
+		password string
+		wantErr  bool
+	}{
+		{
+			name:     "15 character minimum",
+			password: "123456789012345",
+		},
+		{
+			name:     "14 characters rejected",
+			password: "12345678901234",
+			wantErr:  true,
+		},
+		{
+			name:     "72 byte maximum",
+			password: strings.Repeat("a", 72),
+		},
+		{
+			name:     "73 bytes rejected",
+			password: strings.Repeat("a", 73),
+			wantErr:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := NewService(&fakeUserRepository{})
+
+			_, err := service.Register(
+				context.Background(),
+				"Test",
+				"User",
+				"test@example.com",
+				tt.password,
+			)
+
+			if tt.wantErr && !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput, got %v", err)
+			}
+
+			if !tt.wantErr && err != nil {
+				t.Fatalf("expected success, got %v", err)
+			}
+		})
+	}
+}
+
+func TestRegisterRejectsMalformedEmailDomains(t *testing.T) {
+	emails := []string{
+		"user@example..com",
+		"user@-example.com",
+		"user@example-.com",
+		"user@localhost",
+	}
+
+	for _, email := range emails {
+		t.Run(email, func(t *testing.T) {
+			service := NewService(&fakeUserRepository{})
+
+			_, err := service.Register(
+				context.Background(),
+				"Test",
+				"User",
+				email,
+				"Correct-Horse-Battery!",
+			)
+
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf(
+					"expected ErrInvalidInput for %q, got %v",
+					email,
+					err,
+				)
+			}
+		})
+	}
+}
+
 func TestRegisterRejectsDuplicateEmail(t *testing.T) {
 	repo := &fakeUserRepository{
 		user: &User{
@@ -144,7 +231,7 @@ func TestRegisterRejectsDuplicateEmail(t *testing.T) {
 		"Haileamlak",
 		"Gashaw",
 		"HAILE@example.com",
-		"SecurePass123",
+		"Correct-Horse-Battery!",
 	)
 
 	if !errors.Is(err, ErrEmailAlreadyExists) {
