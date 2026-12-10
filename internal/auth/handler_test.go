@@ -30,6 +30,7 @@ func setupRouter(service RegistrationService) *gin.Engine {
 
 	router := gin.New()
 	handler := NewHandler(service)
+
 	router.POST("/api/v1/auth/register", handler.Register)
 
 	return router
@@ -52,7 +53,7 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 		"first_name": "Test",
 		"last_name": "User",
 		"email": "test@example.com",
-		"password": "SecurePass123"
+		"password": "Correct-Horse-Battery!"
 	}`
 
 	request := httptest.NewRequest(
@@ -60,22 +61,28 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 		"/api/v1/auth/register",
 		strings.NewReader(body),
 	)
+
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusCreated {
-		t.Fatalf("expected status 201, got %d: %s",
-			recorder.Code, recorder.Body.String())
+		t.Fatalf(
+			"expected status 201, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
 	}
 
 	var response map[string]interface{}
+
 	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 		t.Fatalf("invalid JSON response: %v", err)
 	}
 
 	user, ok := response["user"].(map[string]interface{})
+
 	if !ok {
 		t.Fatal("expected user object in response")
 	}
@@ -104,6 +111,7 @@ func TestRegisterHandlerInvalidInput(t *testing.T) {
 		"/api/v1/auth/register",
 		strings.NewReader(body),
 	)
+
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -125,7 +133,7 @@ func TestRegisterHandlerDuplicateEmail(t *testing.T) {
 		"first_name": "Test",
 		"last_name": "User",
 		"email": "test@example.com",
-		"password": "SecurePass123"
+		"password": "Correct-Horse-Battery!"
 	}`
 
 	request := httptest.NewRequest(
@@ -133,6 +141,7 @@ func TestRegisterHandlerDuplicateEmail(t *testing.T) {
 		"/api/v1/auth/register",
 		strings.NewReader(body),
 	)
+
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -152,6 +161,7 @@ func TestRegisterHandlerMalformedJSON(t *testing.T) {
 		"/api/v1/auth/register",
 		strings.NewReader(`{"first_name":`),
 	)
+
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -173,7 +183,7 @@ func TestRegisterHandlerInternalError(t *testing.T) {
 		"first_name": "Test",
 		"last_name": "User",
 		"email": "test@example.com",
-		"password": "SecurePass123"
+		"password": "Correct-Horse-Battery!"
 	}`
 
 	request := httptest.NewRequest(
@@ -181,6 +191,7 @@ func TestRegisterHandlerInternalError(t *testing.T) {
 		"/api/v1/auth/register",
 		strings.NewReader(body),
 	)
+
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -204,6 +215,7 @@ func TestRegisterHandlerOversizedRequest(t *testing.T) {
 		"/api/v1/auth/register",
 		strings.NewReader(largeBody),
 	)
+
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -215,5 +227,78 @@ func TestRegisterHandlerOversizedRequest(t *testing.T) {
 			recorder.Code,
 			recorder.Body.String(),
 		)
+	}
+}
+
+func TestRegisterRejectsUnknownJSONField(t *testing.T) {
+	service := &fakeRegistrationService{}
+	router := setupRouter(service)
+
+	body := `{
+		"first_name": "Test",
+		"last_name": "User",
+		"email": "test@example.com",
+		"password": "Correct-Horse-Battery!",
+		"is_admin": true
+	}`
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/register",
+		strings.NewReader(body),
+	)
+
+	request.Header.Set("Content-Type", "application/json")
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected status 400, got %d", recorder.Code)
+	}
+}
+
+func TestRegisterRejectsTrailingJSONValue(t *testing.T) {
+	service := &fakeRegistrationService{}
+	router := setupRouter(service)
+
+	body := `{
+		"first_name": "Test",
+		"last_name": "User",
+		"email": "test@example.com",
+		"password": "Correct-Horse-Battery!"
+	} {}`
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/register",
+		strings.NewReader(body),
+	)
+
+	request.Header.Set("Content-Type", "application/json")
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected status 400, got %d", recorder.Code)
+	}
+}
+
+func TestRegisterRequiresJSONContentType(t *testing.T) {
+	service := &fakeRegistrationService{}
+	router := setupRouter(service)
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/register",
+		strings.NewReader(`{}`),
+	)
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected status 415, got %d", recorder.Code)
 	}
 }

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
+	"net/mail"
 	"strings"
 	"unicode/utf8"
 
@@ -13,12 +13,17 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+const (
+	maxNameRunes     = 100
+	maxEmailBytes    = 255
+	minPasswordRunes = 15
+	maxPasswordBytes = 72 // bcrypt silently truncates passwords beyond 72 bytes.
+)
+
 var (
 	ErrInvalidInput       = errors.New("invalid input")
 	ErrEmailAlreadyExists = errors.New("email already exists")
 )
-
-var emailPattern = regexp.MustCompile(`^[^@\s]+@[^@\s]+\.[^@\s]+$`)
 
 type UserRepository interface {
 	Create(ctx context.Context, user *User) error
@@ -42,23 +47,41 @@ func (s *Service) Register(
 	email = strings.ToLower(strings.TrimSpace(email))
 
 	if firstName == "" || lastName == "" {
-		return nil, fmt.Errorf("%w: first and last name are required", ErrInvalidInput)
+		return nil, fmt.Errorf(
+			"%w: first and last name are required",
+			ErrInvalidInput,
+		)
 	}
 
-	if utf8.RuneCountInString(firstName) > 100 ||
-		utf8.RuneCountInString(lastName) > 100 {
-		return nil, fmt.Errorf("%w: name is too long", ErrInvalidInput)
+	if utf8.RuneCountInString(firstName) > maxNameRunes ||
+		utf8.RuneCountInString(lastName) > maxNameRunes {
+		return nil, fmt.Errorf(
+			"%w: each name must be at most %d characters",
+			ErrInvalidInput,
+			maxNameRunes,
+		)
 	}
 
-	if !emailPattern.MatchString(email) || len(email) > 255 {
-		return nil, fmt.Errorf("%w: invalid email address", ErrInvalidInput)
+	if len(email) == 0 || len(email) > maxEmailBytes || !validEmail(email) {
+		return nil, fmt.Errorf(
+			"%w: invalid email address",
+			ErrInvalidInput,
+		)
 	}
 
-	if len(password) < 8 || len(password) > 72 {
-		return nil, fmt.Errorf("%w: password must be between 8 and 72 bytes", ErrInvalidInput)
+	if !utf8.ValidString(password) ||
+		utf8.RuneCountInString(password) < minPasswordRunes ||
+		len(password) > maxPasswordBytes {
+		return nil, fmt.Errorf(
+			"%w: password must contain at least %d characters and no more than %d bytes",
+			ErrInvalidInput,
+			minPasswordRunes,
+			maxPasswordBytes,
+		)
 	}
 
 	_, err := s.repo.GetByEmail(ctx, email)
+
 	if err == nil {
 		return nil, ErrEmailAlreadyExists
 	}
@@ -71,6 +94,7 @@ func (s *Service) Register(
 		[]byte(password),
 		bcrypt.DefaultCost,
 	)
+
 	if err != nil {
 		return nil, fmt.Errorf("hash password: %w", err)
 	}
@@ -84,6 +108,7 @@ func (s *Service) Register(
 
 	if err := s.repo.Create(ctx, user); err != nil {
 		var pgErr *pgconn.PgError
+
 		if errors.As(err, &pgErr) &&
 			pgErr.Code == "23505" &&
 			pgErr.ConstraintName == "users_email_lower_unique" {
@@ -94,4 +119,46 @@ func (s *Service) Register(
 	}
 
 	return user, nil
+}
+
+func validEmail(value string) bool {
+	address, err := mail.ParseAddress(value)
+
+	if err != nil || address.Address != value {
+		return false
+	}
+
+	// Keep the accepted format predictable:
+	// one local/domain separator and non-empty DNS labels.
+	// Internationalized domains should be IDNA-encoded.
+
+	parts := strings.Split(value, "@")
+
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return false
+	}
+
+	labels := strings.Split(parts[1], ".")
+
+	if len(labels) < 2 {
+		return false
+	}
+
+	for _, label := range labels {
+		if label == "" ||
+			label[0] == '-' ||
+			label[len(label)-1] == '-' {
+			return false
+		}
+
+		for _, r := range label {
+			if !((r >= 'a' && r <= 'z') ||
+				(r >= '0' && r <= '9') ||
+				r == '-') {
+				return false
+			}
+		}
+	}
+
+	return true
 }

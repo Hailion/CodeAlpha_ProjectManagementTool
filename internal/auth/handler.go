@@ -2,12 +2,18 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"mime"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hailion/codealpha-project-management-tool/internal/users"
 )
+
+const maxRegistrationBodyBytes = 16 << 10 // 16 KiB
 
 type RegistrationService interface {
 	Register(
@@ -21,9 +27,7 @@ type Handler struct {
 }
 
 func NewHandler(service RegistrationService) *Handler {
-	return &Handler{
-		service: service,
-	}
+	return &Handler{service: service}
 }
 
 type registerRequest struct {
@@ -34,26 +38,47 @@ type registerRequest struct {
 }
 
 func (h *Handler) Register(c *gin.Context) {
-	var request registerRequest
+	mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
+
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		c.JSON(http.StatusUnsupportedMediaType, gin.H{
+			"error": "Content-Type must be application/json",
+		})
+		return
+	}
 
 	c.Request.Body = http.MaxBytesReader(
 		c.Writer,
 		c.Request.Body,
-		1<<20, // 1 MiB
+		maxRegistrationBodyBytes,
 	)
 
-	if err := c.ShouldBindJSON(&request); err != nil {
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+
+	var request registerRequest
+
+	if err := decoder.Decode(&request); err != nil {
 		var maxBytesErr *http.MaxBytesError
 
 		if errors.As(err, &maxBytesErr) {
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{
-				"error": "request body exceeds the 1 MiB limit",
+				"error": "request body exceeds the 16 KiB limit",
 			})
 			return
 		}
 
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": "invalid JSON request",
+		})
+		return
+	}
+
+	// A request must contain exactly one JSON value.
+	// Reject trailing objects or additional data.
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "request body must contain exactly one JSON object",
 		})
 		return
 	}
@@ -83,6 +108,7 @@ func (h *Handler) Register(c *gin.Context) {
 				"error": "registration failed",
 			})
 		}
+
 		return
 	}
 

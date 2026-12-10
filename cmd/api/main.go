@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -16,28 +21,39 @@ import (
 )
 
 func main() {
-	if err := godotenv.Load(); err != nil && !os.IsNotExist(err) {
-		log.Fatalf("load environment: %v", err)
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("load environment: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	appEnv := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV")))
+	if appEnv == "production" {
+		gin.SetMode(gin.ReleaseMode)
+	} else {
+		gin.SetMode(gin.DebugMode)
+	}
 
-	db, err := database.Connect(ctx)
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 5*time.Second)
+	db, err := database.Connect(startupCtx)
+	cancelStartup()
 	if err != nil {
-		log.Fatalf("database initialization failed: %v", err)
+		return fmt.Errorf("database initialization failed: %w", err)
 	}
 	defer db.Close()
 
-	log.Println("PostgreSQL connection established")
+	router := gin.New()
+	router.Use(gin.Logger(), gin.Recovery())
 
-	router := gin.Default()
 	userRepository := users.NewRepository(db)
 	userService := users.NewService(userRepository)
 	authHandler := auth.NewHandler(userService)
 
-	api := router.Group("/api/v1")
-	api.POST("/auth/register", authHandler.Register)
+	router.POST("/api/v1/auth/register", authHandler.Register)
 
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
@@ -61,14 +77,53 @@ func main() {
 		})
 	})
 
-	port := os.Getenv("PORT")
+	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {
 		port = "8080"
 	}
 
-	log.Printf("API server starting on port %s", port)
-
-	if err := router.Run(":" + port); err != nil {
-		log.Fatalf("server failed: %v", err)
+	server := &http.Server{
+		Addr:              ":" + port,
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
+
+	serverErrors := make(chan error, 1)
+
+	go func() {
+		log.Printf("API server listening on port %s", port)
+		serverErrors <- server.ListenAndServe()
+	}()
+
+	shutdownCtx, stop := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stop()
+
+	select {
+	case err := <-serverErrors:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("HTTP server failed: %w", err)
+		}
+		return nil
+
+	case <-shutdownCtx.Done():
+		log.Println("shutdown signal received")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := server.Shutdown(ctx); err != nil {
+		_ = server.Close()
+		return fmt.Errorf("graceful server shutdown failed: %w", err)
+	}
+
+	return nil
 }
