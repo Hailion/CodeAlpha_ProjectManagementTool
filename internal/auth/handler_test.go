@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/hailion/codealpha-project-management-tool/internal/email"
 	"github.com/hailion/codealpha-project-management-tool/internal/users"
 )
 
@@ -25,13 +26,76 @@ func (f *fakeRegistrationService) Register(
 	return f.user, f.err
 }
 
+type fakeVerificationService struct {
+	token         string
+	userID        int64
+	issueErr      error
+	verifyErr     error
+	issuedForID   int64
+	verifyCalls   int
+	verifiedToken string
+}
+
+func (f *fakeVerificationService) Issue(
+	ctx context.Context,
+	userID int64,
+) (string, error) {
+	f.issuedForID = userID
+	return f.token, f.issueErr
+}
+
+func (f *fakeVerificationService) Verify(
+	ctx context.Context,
+	rawToken string,
+) (int64, error) {
+	f.verifyCalls++
+	f.verifiedToken = rawToken
+	return f.userID, f.verifyErr
+}
+
+type fakeEmailSender struct {
+	recipient       string
+	firstName       string
+	verificationURL string
+	err             error
+}
+
+func (f *fakeEmailSender) SendVerificationEmail(
+	ctx context.Context,
+	recipient string,
+	firstName string,
+	verificationURL string,
+) error {
+	f.recipient = recipient
+	f.firstName = firstName
+	f.verificationURL = verificationURL
+	return f.err
+}
+
+var _ email.VerificationSender = (*fakeEmailSender)(nil)
+
 func setupRouter(service RegistrationService) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 
 	router := gin.New()
-	handler := NewHandler(service)
+
+	verificationService := &fakeVerificationService{
+		token:  strings.Repeat("a", 43),
+		userID: 1,
+	}
+
+	emailSender := &fakeEmailSender{}
+
+	handler := NewHandler(
+		service,
+		verificationService,
+		emailSender,
+		"http://localhost:8080",
+	)
 
 	router.POST("/api/v1/auth/register", handler.Register)
+	router.GET("/api/v1/auth/verify-email", handler.VerifyEmailPage)
+	router.POST("/api/v1/auth/verify-email", handler.ConfirmEmail)
 
 	return router
 }
@@ -67,9 +131,9 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
 
-	if recorder.Code != http.StatusCreated {
+	if recorder.Code != http.StatusAccepted {
 		t.Fatalf(
-			"expected status 201, got %d: %s",
+			"expected status 202, got %d: %s",
 			recorder.Code,
 			recorder.Body.String(),
 		)
@@ -300,5 +364,185 @@ func TestRegisterRequiresJSONContentType(t *testing.T) {
 
 	if recorder.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("expected status 415, got %d", recorder.Code)
+	}
+}
+
+func TestVerifyEmailPageDoesNotConsumeToken(t *testing.T) {
+	service := &fakeRegistrationService{}
+	router := setupRouter(service)
+
+	token := strings.Repeat("a", 43)
+
+	request := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/auth/verify-email?token="+token,
+		nil,
+	)
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", recorder.Code)
+	}
+
+	if !strings.Contains(recorder.Body.String(), "Verify email address") {
+		t.Error("expected verification confirmation page")
+	}
+
+	if !strings.Contains(recorder.Body.String(), token) {
+		t.Error("expected confirmation form to contain the token")
+	}
+}
+
+func TestVerifyEmailPageRejectsMalformedToken(t *testing.T) {
+	router := setupRouter(&fakeRegistrationService{})
+
+	request := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/auth/verify-email?token=invalid",
+		nil,
+	)
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected status 400, got %d", recorder.Code)
+	}
+}
+
+func TestConfirmEmailSuccess(t *testing.T) {
+	router := setupRouter(&fakeRegistrationService{})
+
+	token := strings.Repeat("a", 43)
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/verify-email",
+		strings.NewReader("token="+token),
+	)
+
+	request.Header.Set(
+		"Content-Type",
+		"application/x-www-form-urlencoded",
+	)
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf(
+			"expected status 200, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
+	}
+
+	if !strings.Contains(recorder.Body.String(), "verified successfully") {
+		t.Error("expected successful verification message")
+	}
+}
+
+func TestConfirmEmailRejectsInvalidToken(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	verificationService := &fakeVerificationService{
+		token:     strings.Repeat("a", 43),
+		verifyErr: errors.New("invalid or expired token"),
+	}
+
+	handler := NewHandler(
+		&fakeRegistrationService{},
+		verificationService,
+		&fakeEmailSender{},
+		"http://localhost:8080",
+	)
+
+	router := gin.New()
+	router.POST("/api/v1/auth/verify-email", handler.ConfirmEmail)
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/verify-email",
+		strings.NewReader("token="+strings.Repeat("a", 43)),
+	)
+
+	request.Header.Set(
+		"Content-Type",
+		"application/x-www-form-urlencoded",
+	)
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected status 400, got %d", recorder.Code)
+	}
+}
+
+func TestConfirmEmailRejectsUnsupportedContentType(t *testing.T) {
+	router := setupRouter(&fakeRegistrationService{})
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/verify-email",
+		strings.NewReader("token="+strings.Repeat("a", 43)),
+	)
+
+	request.Header.Set("Content-Type", "text/plain")
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected status 415, got %d", recorder.Code)
+	}
+}
+
+func TestConfirmEmailRejectsDuplicateTokenFields(t *testing.T) {
+	router := setupRouter(&fakeRegistrationService{})
+
+	body := "token=" + strings.Repeat("a", 43) +
+		"&token=" + strings.Repeat("b", 43)
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/verify-email",
+		strings.NewReader(body),
+	)
+	request.Header.Set(
+		"Content-Type",
+		"application/x-www-form-urlencoded",
+	)
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected status 400, got %d", recorder.Code)
+	}
+}
+
+func TestConfirmEmailRejectsUnexpectedFormFields(t *testing.T) {
+	router := setupRouter(&fakeRegistrationService{})
+
+	body := "token=" + strings.Repeat("a", 43) + "&extra=value"
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/verify-email",
+		strings.NewReader(body),
+	)
+	request.Header.Set(
+		"Content-Type",
+		"application/x-www-form-urlencoded",
+	)
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected status 400, got %d", recorder.Code)
 	}
 }
