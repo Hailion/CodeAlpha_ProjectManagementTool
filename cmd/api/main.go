@@ -16,8 +16,11 @@ import (
 	"github.com/joho/godotenv"
 
 	"github.com/hailion/codealpha-project-management-tool/internal/auth"
+	"github.com/hailion/codealpha-project-management-tool/internal/config"
 	"github.com/hailion/codealpha-project-management-tool/internal/database"
+	"github.com/hailion/codealpha-project-management-tool/internal/email"
 	"github.com/hailion/codealpha-project-management-tool/internal/users"
+	"github.com/hailion/codealpha-project-management-tool/internal/verification"
 )
 
 func main() {
@@ -31,8 +34,15 @@ func run() error {
 		return fmt.Errorf("load environment: %w", err)
 	}
 
-	appEnv := strings.ToLower(strings.TrimSpace(os.Getenv("APP_ENV")))
-	if appEnv == "production" {
+	appConfig, err := config.LoadAppConfig(
+		os.Getenv("APP_ENV"),
+		os.Getenv("APP_BASE_URL"),
+	)
+	if err != nil {
+		return fmt.Errorf("application configuration: %w", err)
+	}
+
+	if appConfig.Environment == "production" {
 		gin.SetMode(gin.ReleaseMode)
 	} else {
 		gin.SetMode(gin.DebugMode)
@@ -51,9 +61,31 @@ func run() error {
 
 	userRepository := users.NewRepository(db)
 	userService := users.NewService(userRepository)
-	authHandler := auth.NewHandler(userService)
+
+	verificationRepository := verification.NewRepository(db)
+	verificationService := verification.NewService(verificationRepository)
+
+	resendAPIKey := strings.TrimSpace(os.Getenv("RESEND_API_KEY"))
+	resendFromEmail := strings.TrimSpace(os.Getenv("RESEND_FROM_EMAIL"))
+
+	emailSender, err := email.NewResendSender(
+		resendAPIKey,
+		resendFromEmail,
+	)
+	if err != nil {
+		return fmt.Errorf("initialize email sender: %w", err)
+	}
+
+	authHandler := auth.NewHandler(
+		userService,
+		verificationService,
+		emailSender,
+		appConfig.BaseURL,
+	)
 
 	router.POST("/api/v1/auth/register", authHandler.Register)
+	router.GET("/api/v1/auth/verify-email", authHandler.VerifyEmailPage)
+	router.POST("/api/v1/auth/verify-email", authHandler.ConfirmEmail)
 
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
