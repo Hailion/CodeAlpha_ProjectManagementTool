@@ -28,6 +28,7 @@ var (
 type UserRepository interface {
 	Create(ctx context.Context, user *User) error
 	GetByEmail(ctx context.Context, email string) (*User, error)
+	GetUnverifiedByEmail(ctx context.Context, email string) (*User, error)
 }
 
 type Service struct {
@@ -161,4 +162,22 @@ func validEmail(value string) bool {
 	}
 
 	return true
+}
+
+func (s *Service) FindUnverifiedByEmail(
+	ctx context.Context,
+	email string,
+) (*User, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+
+	if len(email) == 0 || len(email) > maxEmailBytes || !validEmail(email) {
+		return nil, fmt.Errorf("%w: invalid email address", ErrInvalidInput)
+	}
+
+	user, err := s.repo.GetUnverifiedByEmail(ctx, email)
+	if err != nil {
+		return nil, fmt.Errorf("find unverified user: %w", err)
+	}
+
+	return user, nil
 }
