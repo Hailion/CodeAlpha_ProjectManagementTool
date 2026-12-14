@@ -76,3 +76,40 @@ func (r *Repository) GetByEmail(ctx context.Context, email string) (*User, error
 
 	return user, nil
 }
+
+func (r *Repository) GetUnverifiedByEmail(
+	ctx context.Context,
+	email string,
+) (*User, error) {
+	query := `
+        SELECT
+            id,
+            first_name,
+            last_name,
+            email,
+            password_hash,
+            created_at,
+            updated_at
+        FROM users
+        WHERE LOWER(email) = LOWER($1)
+          AND email_verified_at IS NULL
+    `
+
+	user := &User{}
+
+	err := r.db.QueryRow(ctx, query, email).Scan(
+		&user.ID,
+		&user.FirstName,
+		&user.LastName,
+		&user.Email,
+		&user.PasswordHash,
+		&user.CreatedAt,
+		&user.UpdatedAt,
+	)
+
+	if err != nil {
+		return nil, err
+	}
+
+	return user, nil
+}
