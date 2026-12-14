@@ -11,8 +11,9 @@ import (
 )
 
 type fakeUserRepository struct {
-	user      *User
-	createErr error
+	user           *User
+	unverifiedUser *User
+	createErr      error
 }
 
 func (f *fakeUserRepository) GetByEmail(
@@ -21,6 +22,17 @@ func (f *fakeUserRepository) GetByEmail(
 ) (*User, error) {
 	if f.user != nil && f.user.Email == email {
 		return f.user, nil
+	}
+
+	return nil, pgx.ErrNoRows
+}
+
+func (f *fakeUserRepository) GetUnverifiedByEmail(
+	ctx context.Context,
+	email string,
+) (*User, error) {
+	if f.unverifiedUser != nil && f.unverifiedUser.Email == email {
+		return f.unverifiedUser, nil
 	}
 
 	return nil, pgx.ErrNoRows
@@ -236,5 +248,61 @@ func TestRegisterRejectsDuplicateEmail(t *testing.T) {
 
 	if !errors.Is(err, ErrEmailAlreadyExists) {
 		t.Errorf("expected ErrEmailAlreadyExists, got %v", err)
+	}
+}
+
+func TestFindUnverifiedByEmailSuccess(t *testing.T) {
+	expectedUser := &User{
+		ID:    1,
+		Email: "haile@example.com",
+	}
+
+	repo := &fakeUserRepository{
+		unverifiedUser: expectedUser,
+	}
+
+	service := NewService(repo)
+
+	user, err := service.FindUnverifiedByEmail(
+		context.Background(),
+		" HAILE@EXAMPLE.COM ",
+	)
+
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+
+	if user != expectedUser {
+		t.Fatal("expected the matching unverified user")
+	}
+}
+
+func TestFindUnverifiedByEmailNotFound(t *testing.T) {
+	service := NewService(&fakeUserRepository{})
+
+	user, err := service.FindUnverifiedByEmail(
+		context.Background(),
+		"unknown@example.com",
+	)
+
+	if user != nil {
+		t.Fatal("expected nil user for unknown email")
+	}
+
+	if !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("expected pgx.ErrNoRows, got %v", err)
+	}
+}
+
+func TestFindUnverifiedByEmailRejectsInvalidEmail(t *testing.T) {
+	service := NewService(&fakeUserRepository{})
+
+	_, err := service.FindUnverifiedByEmail(
+		context.Background(),
+		"invalid-email",
+	)
+
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput, got %v", err)
 	}
 }
