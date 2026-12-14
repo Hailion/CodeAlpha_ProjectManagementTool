@@ -19,6 +19,13 @@ type fakeRegistrationService struct {
 	err  error
 }
 
+func (f *fakeRegistrationService) FindUnverifiedByEmail(
+	ctx context.Context,
+	email string,
+) (*users.User, error) {
+	return f.user, f.err
+}
+
 func (f *fakeRegistrationService) Register(
 	ctx context.Context,
 	firstName, lastName, email, password string,
