@@ -24,6 +24,11 @@ type RegistrationService interface {
 		ctx context.Context,
 		firstName, lastName, email, password string,
 	) (*users.User, error)
+
+	FindUnverifiedByEmail(
+		ctx context.Context,
+		email string,
+	) (*users.User, error)
 }
 
 type VerificationService interface {
