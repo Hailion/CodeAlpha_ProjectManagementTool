@@ -175,6 +175,10 @@ func (s *Service) FindUnverifiedByEmail(
 	}
 
 	user, err := s.repo.GetUnverifiedByEmail(ctx, email)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("find unverified user: %w", err)
 	}

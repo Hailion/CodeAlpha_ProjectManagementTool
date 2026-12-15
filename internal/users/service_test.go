@@ -276,7 +276,6 @@ func TestFindUnverifiedByEmailSuccess(t *testing.T) {
 		t.Fatal("expected the matching unverified user")
 	}
 }
-
 func TestFindUnverifiedByEmailNotFound(t *testing.T) {
 	service := NewService(&fakeUserRepository{})
 
@@ -285,12 +284,12 @@ func TestFindUnverifiedByEmailNotFound(t *testing.T) {
 		"unknown@example.com",
 	)
 
-	if user != nil {
-		t.Fatal("expected nil user for unknown email")
+	if err != nil {
+		t.Fatalf("expected no error for unknown email, got %v", err)
 	}
 
-	if !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatalf("expected pgx.ErrNoRows, got %v", err)
+	if user != nil {
+		t.Fatal("expected nil user for unknown email")
 	}
 }
 
