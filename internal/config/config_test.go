@@ -1,8 +1,12 @@
 package config
 
-import "testing"
+import (
+	"encoding/base64"
+	"testing"
+)
 
 func TestLoadAppConfig(t *testing.T) {
+	validSecret := base64.StdEncoding.EncodeToString(make([]byte, 32))
 	tests := []struct {
 		name        string
 		environment string
@@ -80,8 +84,11 @@ func TestLoadAppConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := LoadAppConfig(tt.environment, tt.baseURL)
-
+			got, err := LoadAppConfig(
+				tt.environment,
+				tt.baseURL,
+				validSecret,
+			)
 			if tt.wantError {
 				if err == nil {
 					t.Fatal("expected an error, got nil")
@@ -106,5 +113,58 @@ func TestLoadAppConfig(t *testing.T) {
 				)
 			}
 		})
+	}
+}
+
+func TestLoadAppConfigRejectsInvalidRateLimitSecret(t *testing.T) {
+	tests := []struct {
+		name   string
+		secret string
+	}{
+		{name: "empty secret", secret: ""},
+		{name: "invalid base64", secret: "not-valid-base64!"},
+		{
+			name:   "secret too short",
+			secret: base64.StdEncoding.EncodeToString(make([]byte, 16)),
+		},
+		{
+			name:   "secret too long",
+			secret: base64.StdEncoding.EncodeToString(make([]byte, 64)),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := LoadAppConfig(
+				"development",
+				"http://localhost:8080",
+				tt.secret,
+			)
+
+			if err == nil {
+				t.Fatal("expected invalid rate-limit secret to be rejected")
+			}
+		})
+	}
+}
+
+func TestLoadAppConfigDecodesRateLimitSecret(t *testing.T) {
+	secret := make([]byte, 32)
+	encodedSecret := base64.StdEncoding.EncodeToString(secret)
+
+	got, err := LoadAppConfig(
+		"development",
+		"http://localhost:8080",
+		encodedSecret,
+	)
+	if err != nil {
+		t.Fatalf("expected valid configuration, got error: %v", err)
+	}
+
+	if len(got.RateLimitSecret) != 32 {
+		t.Fatalf(
+			"expected decoded secret length 32, got %d",
+			len(got.RateLimitSecret),
+		)
 	}
 }
