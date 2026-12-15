@@ -7,6 +7,8 @@ import (
 
 func TestLoadAppConfig(t *testing.T) {
 	validSecret := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	validEncryptionKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
+
 	tests := []struct {
 		name        string
 		environment string
@@ -88,7 +90,9 @@ func TestLoadAppConfig(t *testing.T) {
 				tt.environment,
 				tt.baseURL,
 				validSecret,
+				validEncryptionKey,
 			)
+
 			if tt.wantError {
 				if err == nil {
 					t.Fatal("expected an error, got nil")
@@ -117,6 +121,8 @@ func TestLoadAppConfig(t *testing.T) {
 }
 
 func TestLoadAppConfigRejectsInvalidRateLimitSecret(t *testing.T) {
+	validEncryptionKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
+
 	tests := []struct {
 		name   string
 		secret string
@@ -139,6 +145,7 @@ func TestLoadAppConfigRejectsInvalidRateLimitSecret(t *testing.T) {
 				"development",
 				"http://localhost:8080",
 				tt.secret,
+				validEncryptionKey,
 			)
 
 			if err == nil {
@@ -151,11 +158,13 @@ func TestLoadAppConfigRejectsInvalidRateLimitSecret(t *testing.T) {
 func TestLoadAppConfigDecodesRateLimitSecret(t *testing.T) {
 	secret := make([]byte, 32)
 	encodedSecret := base64.StdEncoding.EncodeToString(secret)
+	validEncryptionKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
 
 	got, err := LoadAppConfig(
 		"development",
 		"http://localhost:8080",
 		encodedSecret,
+		validEncryptionKey,
 	)
 	if err != nil {
 		t.Fatalf("expected valid configuration, got error: %v", err)
@@ -166,5 +175,73 @@ func TestLoadAppConfigDecodesRateLimitSecret(t *testing.T) {
 			"expected decoded secret length 32, got %d",
 			len(got.RateLimitSecret),
 		)
+	}
+}
+
+func TestLoadAppConfigRejectsInvalidOutboxEncryptionKey(t *testing.T) {
+	validSecret := base64.StdEncoding.EncodeToString(make([]byte, 32))
+
+	tests := []struct {
+		name string
+		key  string
+	}{
+		{name: "empty key", key: ""},
+		{name: "invalid base64", key: "not-valid-base64!"},
+		{
+			name: "key too short",
+			key:  base64.StdEncoding.EncodeToString(make([]byte, 16)),
+		},
+		{
+			name: "key too long",
+			key:  base64.StdEncoding.EncodeToString(make([]byte, 64)),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := LoadAppConfig(
+				"development",
+				"http://localhost:8080",
+				validSecret,
+				tt.key,
+			)
+
+			if err == nil {
+				t.Fatal("expected invalid outbox encryption key to be rejected")
+			}
+		})
+	}
+}
+
+func TestLoadAppConfigDecodesOutboxEncryptionKey(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+
+	encodedKey := base64.StdEncoding.EncodeToString(key)
+	validSecret := base64.StdEncoding.EncodeToString(make([]byte, 32))
+
+	got, err := LoadAppConfig(
+		"development",
+		"http://localhost:8080",
+		validSecret,
+		encodedKey,
+	)
+	if err != nil {
+		t.Fatalf("expected valid configuration, got error: %v", err)
+	}
+
+	if len(got.OutboxEncryptionKey) != 32 {
+		t.Fatalf(
+			"expected decoded encryption key length 32, got %d",
+			len(got.OutboxEncryptionKey),
+		)
+	}
+
+	for i := range key {
+		if got.OutboxEncryptionKey[i] != key[i] {
+			t.Fatalf("decoded encryption key differs at byte %d", i)
+		}
 	}
 }

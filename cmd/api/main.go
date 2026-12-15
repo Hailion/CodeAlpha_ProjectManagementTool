@@ -38,6 +38,7 @@ func run() error {
 		os.Getenv("APP_ENV"),
 		os.Getenv("APP_BASE_URL"),
 		os.Getenv("RATE_LIMIT_SECRET"),
+		os.Getenv("OUTBOX_ENCRYPTION_KEY"),
 	)
 	if err != nil {
 		return fmt.Errorf("application configuration: %w", err)
