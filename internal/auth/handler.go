@@ -2,22 +2,37 @@ package auth
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hailion/codealpha-project-management-tool/internal/email"
 	"github.com/hailion/codealpha-project-management-tool/internal/users"
 )
 
-const maxRegistrationBodyBytes = 16 << 10 // 16 KiB
+const (
+	maxRegistrationBodyBytes       = 16 << 10 // 16 KiB
+	maxResendVerificationBodyBytes = 2 << 10  // 2 KiB
+
+	resendIPLimit         = 10
+	resendEmailLimit      = 3
+	resendRateLimitWindow = 15 * time.Minute
+
+	resendAcceptedMessage = "if an eligible account exists, a verification email will be sent"
+)
 
 type RegistrationService interface {
 	Register(
@@ -41,6 +56,8 @@ type Handler struct {
 	verificationService VerificationService
 	emailSender         email.VerificationSender
 	appBaseURL          string
+	rateLimiter         *RateLimiter
+	rateLimitSecret     []byte
 }
 
 func NewHandler(
@@ -48,12 +65,15 @@ func NewHandler(
 	verificationService VerificationService,
 	emailSender email.VerificationSender,
 	appBaseURL string,
+	rateLimitSecret []byte,
 ) *Handler {
 	return &Handler{
 		service:             service,
 		verificationService: verificationService,
 		emailSender:         emailSender,
 		appBaseURL:          strings.TrimRight(strings.TrimSpace(appBaseURL), "/"),
+		rateLimiter:         NewRateLimiter(),
+		rateLimitSecret:     append([]byte(nil), rateLimitSecret...),
 	}
 }
 
@@ -62,6 +82,19 @@ type registerRequest struct {
 	LastName  string `json:"last_name"`
 	Email     string `json:"email"`
 	Password  string `json:"password"`
+}
+
+type resendVerificationRequest struct {
+	Email string `json:"email"`
+}
+
+func resendEmailRateLimitKey(email string, secret []byte) string {
+	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
+
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte(normalizedEmail))
+
+	return "email:" + hex.EncodeToString(mac.Sum(nil))
 }
 
 func (h *Handler) Register(c *gin.Context) {
@@ -101,7 +134,6 @@ func (h *Handler) Register(c *gin.Context) {
 		return
 	}
 
-	// A request must contain exactly one JSON value.
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": "request body must contain exactly one JSON object",
@@ -198,7 +230,10 @@ func (h *Handler) VerifyEmailPage(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Referrer-Policy", "no-referrer")
-	c.Header("Content-Security-Policy", "default-src 'none'; form-action 'self'; style-src 'unsafe-inline'")
+	c.Header(
+		"Content-Security-Policy",
+		"default-src 'none'; form-action 'self'; style-src 'unsafe-inline'",
+	)
 
 	safeToken := html.EscapeString(token)
 
@@ -254,11 +289,169 @@ func (h *Handler) ConfirmEmail(c *gin.Context) {
 
 	_, err = h.verificationService.Verify(c.Request.Context(), token)
 	if err != nil {
-		c.String(http.StatusBadRequest, "This verification link is invalid, expired, or has already been used.")
+		c.String(
+			http.StatusBadRequest,
+			"This verification link is invalid, expired, or has already been used.",
+		)
 		return
 	}
 
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.String(http.StatusOK, "Your email address has been verified successfully. You can now sign in.")
+
+	c.String(
+		http.StatusOK,
+		"Your email address has been verified successfully. You can now sign in.",
+	)
+}
+
+func (h *Handler) ResendVerification(c *gin.Context) {
+	// Validate content type.
+	mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		c.JSON(http.StatusUnsupportedMediaType, gin.H{
+			"error": "Content-Type must be application/json",
+		})
+		return
+	}
+
+	// Limit request body size.
+	c.Request.Body = http.MaxBytesReader(
+		c.Writer,
+		c.Request.Body,
+		maxResendVerificationBodyBytes,
+	)
+
+	// Strict JSON decoding.
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+
+	var request resendVerificationRequest
+
+	if err := decoder.Decode(&request); err != nil {
+		var maxBytesErr *http.MaxBytesError
+
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+				"error": "request body exceeds the 2 KiB limit",
+			})
+			return
+		}
+
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "invalid JSON request",
+		})
+		return
+	}
+
+	// Reject trailing JSON values or malformed trailing content.
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "request body must contain exactly one JSON object",
+		})
+		return
+	}
+
+	// Apply IP-based rate limiting using the direct connection address.
+	clientIP := c.Request.RemoteAddr
+
+	if host, _, err := net.SplitHostPort(clientIP); err == nil {
+		clientIP = host
+	}
+
+	if !h.rateLimiter.Allow(
+		"ip:"+clientIP,
+		resendIPLimit,
+		resendRateLimitWindow,
+	) {
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error": "too many requests; try again later",
+		})
+		return
+	}
+
+	// Normalize email before applying the email-based limit.
+	emailAddress := strings.ToLower(strings.TrimSpace(request.Email))
+
+	if !h.rateLimiter.Allow(
+		resendEmailRateLimitKey(emailAddress, h.rateLimitSecret),
+		resendEmailLimit,
+		resendRateLimitWindow,
+	) {
+		c.JSON(http.StatusAccepted, gin.H{
+			"message": resendAcceptedMessage,
+		})
+		return
+	}
+
+	// Look up only unverified accounts.
+	user, err := h.service.FindUnverifiedByEmail(
+		c.Request.Context(),
+		emailAddress,
+	)
+
+	// Do not reveal whether an account exists or is verified.
+	if err != nil {
+		if !errors.Is(err, users.ErrInvalidInput) {
+			log.Printf("resend verification: account lookup failed: %v", err)
+		}
+
+		c.JSON(http.StatusAccepted, gin.H{
+			"message": resendAcceptedMessage,
+		})
+		return
+	}
+
+	if user == nil || user.ID <= 0 {
+		c.JSON(http.StatusAccepted, gin.H{
+			"message": resendAcceptedMessage,
+		})
+		return
+	}
+
+	if h.appBaseURL == "" {
+		log.Printf("resend verification: application base URL is not configured")
+
+		c.JSON(http.StatusAccepted, gin.H{
+			"message": resendAcceptedMessage,
+		})
+		return
+	}
+
+	// Issue a new token. The verification repository invalidates
+	// previous unused tokens when issuing a replacement.
+	token, err := h.verificationService.Issue(
+		c.Request.Context(),
+		user.ID,
+	)
+
+	if err != nil {
+		log.Printf("resend verification: token issuance failed: %v", err)
+
+		c.JSON(http.StatusAccepted, gin.H{
+			"message": resendAcceptedMessage,
+		})
+		return
+	}
+
+	verificationURL := fmt.Sprintf(
+		"%s/api/v1/auth/verify-email?token=%s",
+		h.appBaseURL,
+		url.QueryEscape(token),
+	)
+
+	// Send the replacement verification email.
+	if err := h.emailSender.SendVerificationEmail(
+		c.Request.Context(),
+		user.Email,
+		user.FirstName,
+		verificationURL,
+	); err != nil {
+		log.Printf("resend verification: email delivery failed: %v", err)
+	}
+
+	// Always return the same response for account eligibility outcomes.
+	c.JSON(http.StatusAccepted, gin.H{
+		"message": resendAcceptedMessage,
+	})
 }

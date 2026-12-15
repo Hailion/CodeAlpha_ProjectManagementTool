@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -15,14 +16,18 @@ import (
 )
 
 type fakeRegistrationService struct {
-	user *users.User
-	err  error
+	user      *users.User
+	err       error
+	findCalls int
+	findEmail string
 }
 
 func (f *fakeRegistrationService) FindUnverifiedByEmail(
 	ctx context.Context,
 	email string,
 ) (*users.User, error) {
+	f.findCalls++
+	f.findEmail = email
 	return f.user, f.err
 }
 
@@ -98,11 +103,40 @@ func setupRouter(service RegistrationService) *gin.Engine {
 		verificationService,
 		emailSender,
 		"http://localhost:8080",
+		[]byte("01234567890123456789012345678901"),
 	)
 
 	router.POST("/api/v1/auth/register", handler.Register)
 	router.GET("/api/v1/auth/verify-email", handler.VerifyEmailPage)
 	router.POST("/api/v1/auth/verify-email", handler.ConfirmEmail)
+	router.POST(
+		"/api/v1/auth/resend-verification",
+		handler.ResendVerification,
+	)
+
+	return router
+}
+
+func setupResendRouter(
+	service RegistrationService,
+	verificationService *fakeVerificationService,
+	emailSender *fakeEmailSender,
+) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+
+	handler := NewHandler(
+		service,
+		verificationService,
+		emailSender,
+		"http://localhost:8080",
+		[]byte("01234567890123456789012345678901"),
+	)
+
+	router := gin.New()
+	router.POST(
+		"/api/v1/auth/resend-verification",
+		handler.ResendVerification,
+	)
 
 	return router
 }
@@ -464,6 +498,7 @@ func TestConfirmEmailRejectsInvalidToken(t *testing.T) {
 		verificationService,
 		&fakeEmailSender{},
 		"http://localhost:8080",
+		[]byte("01234567890123456789012345678901"),
 	)
 
 	router := gin.New()
@@ -551,5 +586,475 @@ func TestConfirmEmailRejectsUnexpectedFormFields(t *testing.T) {
 
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("expected status 400, got %d", recorder.Code)
+	}
+}
+
+func TestResendVerificationSuccess(t *testing.T) {
+	service := &fakeRegistrationService{
+		user: &users.User{
+			ID:        7,
+			FirstName: "Test",
+			LastName:  "User",
+			Email:     "test@example.com",
+		},
+	}
+
+	verificationService := &fakeVerificationService{
+		token: strings.Repeat("a", 43),
+	}
+
+	emailSender := &fakeEmailSender{}
+
+	router := setupResendRouter(
+		service,
+		verificationService,
+		emailSender,
+	)
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/resend-verification",
+		strings.NewReader(`{"email":"test@example.com"}`),
+	)
+	request.Header.Set("Content-Type", "application/json")
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf(
+			"expected status 202, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
+	}
+
+	if service.findCalls != 1 {
+		t.Fatalf("expected 1 account lookup, got %d", service.findCalls)
+	}
+
+	if verificationService.issuedForID != 7 {
+		t.Errorf(
+			"expected token for user ID 7, got %d",
+			verificationService.issuedForID,
+		)
+	}
+
+	if emailSender.recipient != "test@example.com" {
+		t.Errorf("unexpected recipient: %s", emailSender.recipient)
+	}
+
+	if emailSender.firstName != "Test" {
+		t.Errorf("unexpected first name: %s", emailSender.firstName)
+	}
+
+	if !strings.Contains(emailSender.verificationURL, verificationService.token) {
+		t.Error("verification URL does not contain the issued token")
+	}
+}
+
+func TestResendVerificationDoesNotRevealIneligibleAccount(t *testing.T) {
+	testCases := []struct {
+		name string
+		user *users.User
+	}{
+		{
+			name: "unknown account",
+			user: nil,
+		},
+		{
+			name: "no unverified account found",
+			user: nil,
+		},
+	}
+
+	var responseBodies []string
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &fakeRegistrationService{
+				user: tc.user,
+			}
+
+			router := setupResendRouter(
+				service,
+				&fakeVerificationService{
+					token: strings.Repeat("a", 43),
+				},
+				&fakeEmailSender{},
+			)
+
+			request := httptest.NewRequest(
+				http.MethodPost,
+				"/api/v1/auth/resend-verification",
+				strings.NewReader(`{"email":"test@example.com"}`),
+			)
+			request.Header.Set("Content-Type", "application/json")
+
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+
+			if recorder.Code != http.StatusAccepted {
+				t.Fatalf(
+					"expected status 202, got %d",
+					recorder.Code,
+				)
+			}
+
+			responseBodies = append(
+				responseBodies,
+				strings.TrimSpace(recorder.Body.String()),
+			)
+		})
+	}
+
+	if responseBodies[0] != responseBodies[1] {
+		t.Errorf(
+			"account outcomes returned different responses: %q and %q",
+			responseBodies[0],
+			responseBodies[1],
+		)
+	}
+}
+
+func TestResendVerificationRateLimit(t *testing.T) {
+	service := &fakeRegistrationService{
+		user: &users.User{
+			ID:        7,
+			FirstName: "Test",
+			Email:     "test@example.com",
+		},
+	}
+
+	router := setupResendRouter(
+		service,
+		&fakeVerificationService{
+			token: strings.Repeat("a", 43),
+		},
+		&fakeEmailSender{},
+	)
+
+	for i := 0; i < resendEmailLimit; i++ {
+		request := httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/auth/resend-verification",
+			strings.NewReader(`{"email":"test@example.com"}`),
+		)
+		request.Header.Set("Content-Type", "application/json")
+
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+
+		if recorder.Code != http.StatusAccepted {
+			t.Fatalf(
+				"request %d: expected status 202, got %d",
+				i+1,
+				recorder.Code,
+			)
+		}
+	}
+
+	if service.findCalls != resendEmailLimit {
+		t.Fatalf(
+			"expected %d account lookups, got %d",
+			resendEmailLimit,
+			service.findCalls,
+		)
+	}
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/resend-verification",
+		strings.NewReader(`{"email":"test@example.com"}`),
+	)
+	request.Header.Set("Content-Type", "application/json")
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf(
+			"expected status 202, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
+	}
+
+	if service.findCalls != resendEmailLimit {
+		t.Errorf(
+			"rate-limited request should not perform account lookup; got %d lookups",
+			service.findCalls,
+		)
+	}
+}
+
+func TestResendVerificationFailurePaths(t *testing.T) {
+	testCases := []struct {
+		name      string
+		lookupErr error
+		issueErr  error
+		emailErr  error
+	}{
+		{
+			name:      "account lookup failure",
+			lookupErr: errors.New("database unavailable"),
+		},
+		{
+			name:     "token issuance failure",
+			issueErr: errors.New("token generation failed"),
+		},
+		{
+			name:     "email delivery failure",
+			emailErr: errors.New("email provider unavailable"),
+		},
+	}
+
+	var responseBodies []string
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &fakeRegistrationService{
+				user: &users.User{
+					ID:        7,
+					FirstName: "Test",
+					Email:     "test@example.com",
+				},
+				err: tc.lookupErr,
+			}
+
+			verificationService := &fakeVerificationService{
+				token:    strings.Repeat("a", 43),
+				issueErr: tc.issueErr,
+			}
+
+			emailSender := &fakeEmailSender{
+				err: tc.emailErr,
+			}
+
+			router := setupResendRouter(
+				service,
+				verificationService,
+				emailSender,
+			)
+
+			request := httptest.NewRequest(
+				http.MethodPost,
+				"/api/v1/auth/resend-verification",
+				strings.NewReader(`{"email":"test@example.com"}`),
+			)
+			request.Header.Set("Content-Type", "application/json")
+
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+
+			if recorder.Code != http.StatusAccepted {
+				t.Fatalf(
+					"expected status 202, got %d: %s",
+					recorder.Code,
+					recorder.Body.String(),
+				)
+			}
+
+			body := strings.TrimSpace(recorder.Body.String())
+			responseBodies = append(responseBodies, body)
+
+			if strings.Contains(body, "database unavailable") ||
+				strings.Contains(body, "token generation failed") ||
+				strings.Contains(body, "email provider unavailable") {
+				t.Errorf("response exposed an internal error: %s", body)
+			}
+		})
+	}
+
+	for i := 1; i < len(responseBodies); i++ {
+		if responseBodies[i] != responseBodies[0] {
+			t.Errorf(
+				"failure scenarios returned different responses: %q and %q",
+				responseBodies[0],
+				responseBodies[i],
+			)
+		}
+	}
+}
+
+func TestResendEmailRateLimitKeyNormalizesEmail(t *testing.T) {
+	secret := []byte("01234567890123456789012345678901")
+
+	first := resendEmailRateLimitKey(" User@Example.com ", secret)
+	second := resendEmailRateLimitKey("user@example.com", secret)
+
+	if first != second {
+		t.Fatal("expected normalized email addresses to produce the same rate-limit key")
+	}
+}
+
+func TestResendEmailRateLimitKeySeparatesEmails(t *testing.T) {
+	secret := []byte("01234567890123456789012345678901")
+
+	first := resendEmailRateLimitKey("first@example.com", secret)
+	second := resendEmailRateLimitKey("second@example.com", secret)
+
+	if first == second {
+		t.Fatal("expected different email addresses to produce different rate-limit keys")
+	}
+}
+
+func TestResendEmailRateLimitKeyDependsOnSecret(t *testing.T) {
+	firstSecret := []byte("01234567890123456789012345678901")
+	secondSecret := []byte("abcdefghijklmnopqrstuvwxyz123456")
+
+	first := resendEmailRateLimitKey("user@example.com", firstSecret)
+	second := resendEmailRateLimitKey("user@example.com", secondSecret)
+
+	if first == second {
+		t.Fatal("expected different secrets to produce different rate-limit keys")
+	}
+}
+
+func TestResendVerificationRejectsInvalidRequests(t *testing.T) {
+	testCases := []struct {
+		name        string
+		contentType string
+		body        string
+		wantStatus  int
+	}{
+		{
+			name:        "unsupported content type",
+			contentType: "text/plain",
+			body:        `{"email":"test@example.com"}`,
+			wantStatus:  http.StatusUnsupportedMediaType,
+		},
+		{
+			name:        "malformed JSON",
+			contentType: "application/json",
+			body:        `{"email":`,
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:        "unknown JSON field",
+			contentType: "application/json",
+			body:        `{"email":"test@example.com","extra":"value"}`,
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:        "trailing JSON value",
+			contentType: "application/json",
+			body:        `{"email":"test@example.com"} {}`,
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:        "oversized request body",
+			contentType: "application/json",
+			body: `{"email":"test@example.com","extra":"` +
+				strings.Repeat("a", maxResendVerificationBodyBytes),
+			wantStatus: http.StatusRequestEntityTooLarge,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &fakeRegistrationService{}
+
+			router := setupResendRouter(
+				service,
+				&fakeVerificationService{},
+				&fakeEmailSender{},
+			)
+
+			request := httptest.NewRequest(
+				http.MethodPost,
+				"/api/v1/auth/resend-verification",
+				strings.NewReader(tc.body),
+			)
+			request.Header.Set("Content-Type", tc.contentType)
+
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+
+			if recorder.Code != tc.wantStatus {
+				t.Fatalf(
+					"expected status %d, got %d: %s",
+					tc.wantStatus,
+					recorder.Code,
+					recorder.Body.String(),
+				)
+			}
+
+			if service.findCalls != 0 {
+				t.Errorf(
+					"invalid request reached account lookup; got %d calls",
+					service.findCalls,
+				)
+			}
+		})
+	}
+}
+
+func TestResendVerificationIPRateLimit(t *testing.T) {
+	service := &fakeRegistrationService{}
+
+	router := setupResendRouter(
+		service,
+		&fakeVerificationService{},
+		&fakeEmailSender{},
+	)
+
+	for i := 0; i < resendIPLimit; i++ {
+		body := `{"email":"user` + strconv.Itoa(i) + `@example.com"}`
+
+		request := httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/auth/resend-verification",
+			strings.NewReader(body),
+		)
+		request.Header.Set("Content-Type", "application/json")
+		request.RemoteAddr = "192.0.2.10:54321"
+
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+
+		if recorder.Code != http.StatusAccepted {
+			t.Fatalf(
+				"request %d: expected status 202, got %d: %s",
+				i+1,
+				recorder.Code,
+				recorder.Body.String(),
+			)
+		}
+	}
+
+	if service.findCalls != resendIPLimit {
+		t.Fatalf(
+			"expected %d account lookups, got %d",
+			resendIPLimit,
+			service.findCalls,
+		)
+	}
+
+	// The next request comes from the same IP but uses a new email.
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/resend-verification",
+		strings.NewReader(`{"email":"another@example.com"}`),
+	)
+	request.Header.Set("Content-Type", "application/json")
+	request.RemoteAddr = "192.0.2.10:54321"
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf(
+			"expected status 429, got %d: %s",
+			recorder.Code,
+			recorder.Body.String(),
+		)
+	}
+
+	if service.findCalls != resendIPLimit {
+		t.Errorf(
+			"IP-limited request should not perform account lookup; got %d lookups",
+			service.findCalls,
+		)
 	}
 }

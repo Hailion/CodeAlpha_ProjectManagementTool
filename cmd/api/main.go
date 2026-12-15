@@ -37,6 +37,7 @@ func run() error {
 	appConfig, err := config.LoadAppConfig(
 		os.Getenv("APP_ENV"),
 		os.Getenv("APP_BASE_URL"),
+		os.Getenv("RATE_LIMIT_SECRET"),
 	)
 	if err != nil {
 		return fmt.Errorf("application configuration: %w", err)
@@ -81,9 +82,14 @@ func run() error {
 		verificationService,
 		emailSender,
 		appConfig.BaseURL,
+		appConfig.RateLimitSecret,
 	)
 
 	router.POST("/api/v1/auth/register", authHandler.Register)
+	router.POST(
+		"/api/v1/auth/resend-verification",
+		authHandler.ResendVerification,
+	)
 	router.GET("/api/v1/auth/verify-email", authHandler.VerifyEmailPage)
 	router.POST("/api/v1/auth/verify-email", authHandler.ConfirmEmail)
 
