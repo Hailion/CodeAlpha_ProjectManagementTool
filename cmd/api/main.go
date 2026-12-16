@@ -65,23 +65,52 @@ func run() error {
 	userService := users.NewService(userRepository)
 
 	verificationRepository := verification.NewRepository(db)
-	verificationService := verification.NewService(verificationRepository)
-
-	resendAPIKey := strings.TrimSpace(os.Getenv("RESEND_API_KEY"))
-	resendFromEmail := strings.TrimSpace(os.Getenv("RESEND_FROM_EMAIL"))
+	verificationService := verification.NewService(
+		verificationRepository,
+		appConfig.OutboxEncryptionKey,
+	)
 
 	emailSender, err := email.NewResendSender(
-		resendAPIKey,
-		resendFromEmail,
+		os.Getenv("RESEND_API_KEY"),
+		os.Getenv("RESEND_FROM_EMAIL"),
 	)
 	if err != nil {
 		return fmt.Errorf("initialize email sender: %w", err)
 	}
 
-	authHandler := auth.NewHandler(
-		userService,
-		verificationService,
+	outboxWorker, err := email.NewOutboxWorker(
+		db,
 		emailSender,
+		appConfig.OutboxEncryptionKey,
+	)
+	if err != nil {
+		return fmt.Errorf("initialize email outbox worker: %w", err)
+	}
+
+	workerCtx, cancelWorker := context.WithCancel(context.Background())
+	workerDone := make(chan struct{})
+
+	go func() {
+		defer close(workerDone)
+		outboxWorker.Run(workerCtx)
+	}()
+
+	defer func() {
+		cancelWorker()
+		<-workerDone
+	}()
+
+	registrationService := auth.NewRegistrationService(
+		db,
+		userService,
+		userRepository,
+		verificationService,
+		appConfig.BaseURL,
+	)
+
+	authHandler := auth.NewHandler(
+		registrationService,
+		verificationService,
 		appConfig.BaseURL,
 		appConfig.RateLimitSecret,
 	)
