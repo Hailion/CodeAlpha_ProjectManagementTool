@@ -14,12 +14,10 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/hailion/codealpha-project-management-tool/internal/email"
 	"github.com/hailion/codealpha-project-management-tool/internal/users"
 )
 
@@ -47,14 +45,20 @@ type RegistrationService interface {
 }
 
 type VerificationService interface {
-	Issue(ctx context.Context, userID int64) (string, error)
+	Issue(
+		ctx context.Context,
+		userID int64,
+		recipient string,
+		firstName string,
+		appBaseURL string,
+	) (string, error)
+
 	Verify(ctx context.Context, rawToken string) (int64, error)
 }
 
 type Handler struct {
 	service             RegistrationService
 	verificationService VerificationService
-	emailSender         email.VerificationSender
 	appBaseURL          string
 	rateLimiter         *RateLimiter
 	rateLimitSecret     []byte
@@ -63,14 +67,12 @@ type Handler struct {
 func NewHandler(
 	service RegistrationService,
 	verificationService VerificationService,
-	emailSender email.VerificationSender,
 	appBaseURL string,
 	rateLimitSecret []byte,
 ) *Handler {
 	return &Handler{
 		service:             service,
 		verificationService: verificationService,
-		emailSender:         emailSender,
 		appBaseURL:          strings.TrimRight(strings.TrimSpace(appBaseURL), "/"),
 		rateLimiter:         NewRateLimiter(),
 		rateLimitSecret:     append([]byte(nil), rateLimitSecret...),
@@ -173,42 +175,6 @@ func (h *Handler) Register(c *gin.Context) {
 	if user == nil || user.ID <= 0 {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "registration failed",
-		})
-		return
-	}
-
-	token, err := h.verificationService.Issue(
-		c.Request.Context(),
-		user.ID,
-	)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "account created but verification could not be initiated",
-		})
-		return
-	}
-
-	if h.appBaseURL == "" {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "verification URL is not configured",
-		})
-		return
-	}
-
-	verificationURL := fmt.Sprintf(
-		"%s/api/v1/auth/verify-email?token=%s",
-		h.appBaseURL,
-		url.QueryEscape(token),
-	)
-
-	if err := h.emailSender.SendVerificationEmail(
-		c.Request.Context(),
-		user.Email,
-		user.FirstName,
-		verificationURL,
-	); err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"error": "account created but verification email could not be sent; try again later",
 		})
 		return
 	}
@@ -418,36 +384,19 @@ func (h *Handler) ResendVerification(c *gin.Context) {
 		return
 	}
 
-	// Issue a new token. The verification repository invalidates
-	// previous unused tokens when issuing a replacement.
-	token, err := h.verificationService.Issue(
+	// Issue a new token and enqueue its encrypted email payload.
+	// The repository transaction invalidates previous unused tokens
+	// and inserts the replacement token and email job atomically.
+	_, err = h.verificationService.Issue(
 		c.Request.Context(),
 		user.ID,
+		user.Email,
+		user.FirstName,
+		h.appBaseURL,
 	)
 
 	if err != nil {
-		log.Printf("resend verification: token issuance failed: %v", err)
-
-		c.JSON(http.StatusAccepted, gin.H{
-			"message": resendAcceptedMessage,
-		})
-		return
-	}
-
-	verificationURL := fmt.Sprintf(
-		"%s/api/v1/auth/verify-email?token=%s",
-		h.appBaseURL,
-		url.QueryEscape(token),
-	)
-
-	// Send the replacement verification email.
-	if err := h.emailSender.SendVerificationEmail(
-		c.Request.Context(),
-		user.Email,
-		user.FirstName,
-		verificationURL,
-	); err != nil {
-		log.Printf("resend verification: email delivery failed: %v", err)
+		log.Printf("resend verification: token issuance or enqueue failed: %v", err)
 	}
 
 	// Always return the same response for account eligibility outcomes.

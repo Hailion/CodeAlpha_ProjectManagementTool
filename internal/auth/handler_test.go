@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/hailion/codealpha-project-management-tool/internal/email"
 	"github.com/hailion/codealpha-project-management-tool/internal/users"
 )
 
@@ -44,6 +43,9 @@ type fakeVerificationService struct {
 	issueErr      error
 	verifyErr     error
 	issuedForID   int64
+	issuedTo      string
+	issuedName    string
+	issuedBaseURL string
 	verifyCalls   int
 	verifiedToken string
 }
@@ -51,8 +53,14 @@ type fakeVerificationService struct {
 func (f *fakeVerificationService) Issue(
 	ctx context.Context,
 	userID int64,
+	recipient string,
+	firstName string,
+	appBaseURL string,
 ) (string, error) {
 	f.issuedForID = userID
+	f.issuedTo = recipient
+	f.issuedName = firstName
+	f.issuedBaseURL = appBaseURL
 	return f.token, f.issueErr
 }
 
@@ -65,27 +73,6 @@ func (f *fakeVerificationService) Verify(
 	return f.userID, f.verifyErr
 }
 
-type fakeEmailSender struct {
-	recipient       string
-	firstName       string
-	verificationURL string
-	err             error
-}
-
-func (f *fakeEmailSender) SendVerificationEmail(
-	ctx context.Context,
-	recipient string,
-	firstName string,
-	verificationURL string,
-) error {
-	f.recipient = recipient
-	f.firstName = firstName
-	f.verificationURL = verificationURL
-	return f.err
-}
-
-var _ email.VerificationSender = (*fakeEmailSender)(nil)
-
 func setupRouter(service RegistrationService) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 
@@ -96,12 +83,9 @@ func setupRouter(service RegistrationService) *gin.Engine {
 		userID: 1,
 	}
 
-	emailSender := &fakeEmailSender{}
-
 	handler := NewHandler(
 		service,
 		verificationService,
-		emailSender,
 		"http://localhost:8080",
 		[]byte("01234567890123456789012345678901"),
 	)
@@ -109,10 +93,7 @@ func setupRouter(service RegistrationService) *gin.Engine {
 	router.POST("/api/v1/auth/register", handler.Register)
 	router.GET("/api/v1/auth/verify-email", handler.VerifyEmailPage)
 	router.POST("/api/v1/auth/verify-email", handler.ConfirmEmail)
-	router.POST(
-		"/api/v1/auth/resend-verification",
-		handler.ResendVerification,
-	)
+	router.POST("/api/v1/auth/resend-verification", handler.ResendVerification)
 
 	return router
 }
@@ -120,23 +101,18 @@ func setupRouter(service RegistrationService) *gin.Engine {
 func setupResendRouter(
 	service RegistrationService,
 	verificationService *fakeVerificationService,
-	emailSender *fakeEmailSender,
 ) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 
 	handler := NewHandler(
 		service,
 		verificationService,
-		emailSender,
 		"http://localhost:8080",
 		[]byte("01234567890123456789012345678901"),
 	)
 
 	router := gin.New()
-	router.POST(
-		"/api/v1/auth/resend-verification",
-		handler.ResendVerification,
-	)
+	router.POST("/api/v1/auth/resend-verification", handler.ResendVerification)
 
 	return router
 }
@@ -161,33 +137,22 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 		"password": "Correct-Horse-Battery!"
 	}`
 
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/register",
-		strings.NewReader(body),
-	)
-
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusAccepted {
-		t.Fatalf(
-			"expected status 202, got %d: %s",
-			recorder.Code,
-			recorder.Body.String(),
-		)
+		t.Fatalf("expected status 202, got %d: %s", recorder.Code, recorder.Body.String())
 	}
 
 	var response map[string]interface{}
-
 	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 		t.Fatalf("invalid JSON response: %v", err)
 	}
 
 	user, ok := response["user"].(map[string]interface{})
-
 	if !ok {
 		t.Fatal("expected user object in response")
 	}
@@ -198,25 +163,11 @@ func TestRegisterHandlerSuccess(t *testing.T) {
 }
 
 func TestRegisterHandlerInvalidInput(t *testing.T) {
-	service := &fakeRegistrationService{
-		err: users.ErrInvalidInput,
-	}
-
+	service := &fakeRegistrationService{err: users.ErrInvalidInput}
 	router := setupRouter(service)
 
-	body := `{
-		"first_name": "",
-		"last_name": "User",
-		"email": "invalid",
-		"password": "123"
-	}`
-
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/register",
-		strings.NewReader(body),
-	)
-
+	body := `{"first_name":"","last_name":"User","email":"invalid","password":"123"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -228,25 +179,11 @@ func TestRegisterHandlerInvalidInput(t *testing.T) {
 }
 
 func TestRegisterHandlerDuplicateEmail(t *testing.T) {
-	service := &fakeRegistrationService{
-		err: users.ErrEmailAlreadyExists,
-	}
-
+	service := &fakeRegistrationService{err: users.ErrEmailAlreadyExists}
 	router := setupRouter(service)
 
-	body := `{
-		"first_name": "Test",
-		"last_name": "User",
-		"email": "test@example.com",
-		"password": "Correct-Horse-Battery!"
-	}`
-
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/register",
-		strings.NewReader(body),
-	)
-
+	body := `{"first_name":"Test","last_name":"User","email":"test@example.com","password":"Correct-Horse-Battery!"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -258,15 +195,9 @@ func TestRegisterHandlerDuplicateEmail(t *testing.T) {
 }
 
 func TestRegisterHandlerMalformedJSON(t *testing.T) {
-	service := &fakeRegistrationService{}
-	router := setupRouter(service)
+	router := setupRouter(&fakeRegistrationService{})
 
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/register",
-		strings.NewReader(`{"first_name":`),
-	)
-
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{"first_name":`))
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -278,25 +209,11 @@ func TestRegisterHandlerMalformedJSON(t *testing.T) {
 }
 
 func TestRegisterHandlerInternalError(t *testing.T) {
-	service := &fakeRegistrationService{
-		err: errors.New("database unavailable"),
-	}
-
+	service := &fakeRegistrationService{err: errors.New("database unavailable")}
 	router := setupRouter(service)
 
-	body := `{
-		"first_name": "Test",
-		"last_name": "User",
-		"email": "test@example.com",
-		"password": "Correct-Horse-Battery!"
-	}`
-
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/register",
-		strings.NewReader(body),
-	)
-
+	body := `{"first_name":"Test","last_name":"User","email":"test@example.com","password":"Correct-Horse-Battery!"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -308,51 +225,25 @@ func TestRegisterHandlerInternalError(t *testing.T) {
 }
 
 func TestRegisterHandlerOversizedRequest(t *testing.T) {
-	service := &fakeRegistrationService{}
-	router := setupRouter(service)
+	router := setupRouter(&fakeRegistrationService{})
 
-	largeBody := `{"first_name":"` +
-		strings.Repeat("A", 1<<20) +
-		`"}`
-
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/register",
-		strings.NewReader(largeBody),
-	)
-
+	largeBody := `{"first_name":"` + strings.Repeat("A", 1<<20) + `"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(largeBody))
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusRequestEntityTooLarge {
-		t.Errorf(
-			"expected status 413, got %d: %s",
-			recorder.Code,
-			recorder.Body.String(),
-		)
+		t.Errorf("expected status 413, got %d: %s", recorder.Code, recorder.Body.String())
 	}
 }
 
 func TestRegisterRejectsUnknownJSONField(t *testing.T) {
-	service := &fakeRegistrationService{}
-	router := setupRouter(service)
+	router := setupRouter(&fakeRegistrationService{})
 
-	body := `{
-		"first_name": "Test",
-		"last_name": "User",
-		"email": "test@example.com",
-		"password": "Correct-Horse-Battery!",
-		"is_admin": true
-	}`
-
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/register",
-		strings.NewReader(body),
-	)
-
+	body := `{"first_name":"Test","last_name":"User","email":"test@example.com","password":"Correct-Horse-Battery!","is_admin":true}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -364,22 +255,10 @@ func TestRegisterRejectsUnknownJSONField(t *testing.T) {
 }
 
 func TestRegisterRejectsTrailingJSONValue(t *testing.T) {
-	service := &fakeRegistrationService{}
-	router := setupRouter(service)
+	router := setupRouter(&fakeRegistrationService{})
 
-	body := `{
-		"first_name": "Test",
-		"last_name": "User",
-		"email": "test@example.com",
-		"password": "Correct-Horse-Battery!"
-	} {}`
-
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/register",
-		strings.NewReader(body),
-	)
-
+	body := `{"first_name":"Test","last_name":"User","email":"test@example.com","password":"Correct-Horse-Battery!"} {}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 
 	recorder := httptest.NewRecorder()
@@ -391,15 +270,9 @@ func TestRegisterRejectsTrailingJSONValue(t *testing.T) {
 }
 
 func TestRegisterRequiresJSONContentType(t *testing.T) {
-	service := &fakeRegistrationService{}
-	router := setupRouter(service)
+	router := setupRouter(&fakeRegistrationService{})
 
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/register",
-		strings.NewReader(`{}`),
-	)
-
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{}`))
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
 
@@ -409,16 +282,21 @@ func TestRegisterRequiresJSONContentType(t *testing.T) {
 }
 
 func TestVerifyEmailPageDoesNotConsumeToken(t *testing.T) {
-	service := &fakeRegistrationService{}
-	router := setupRouter(service)
+	verificationService := &fakeVerificationService{
+		token: strings.Repeat("a", 43),
+	}
+	handler := NewHandler(
+		&fakeRegistrationService{},
+		verificationService,
+		"http://localhost:8080",
+		[]byte("01234567890123456789012345678901"),
+	)
+
+	router := gin.New()
+	router.GET("/api/v1/auth/verify-email", handler.VerifyEmailPage)
 
 	token := strings.Repeat("a", 43)
-
-	request := httptest.NewRequest(
-		http.MethodGet,
-		"/api/v1/auth/verify-email?token="+token,
-		nil,
-	)
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/auth/verify-email?token="+token, nil)
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
@@ -434,17 +312,16 @@ func TestVerifyEmailPageDoesNotConsumeToken(t *testing.T) {
 	if !strings.Contains(recorder.Body.String(), token) {
 		t.Error("expected confirmation form to contain the token")
 	}
+
+	if verificationService.verifyCalls != 0 {
+		t.Error("GET verification page must not consume the token")
+	}
 }
 
 func TestVerifyEmailPageRejectsMalformedToken(t *testing.T) {
 	router := setupRouter(&fakeRegistrationService{})
 
-	request := httptest.NewRequest(
-		http.MethodGet,
-		"/api/v1/auth/verify-email?token=invalid",
-		nil,
-	)
-
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/auth/verify-email?token=invalid", nil)
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
 
@@ -457,27 +334,14 @@ func TestConfirmEmailSuccess(t *testing.T) {
 	router := setupRouter(&fakeRegistrationService{})
 
 	token := strings.Repeat("a", 43)
-
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/verify-email",
-		strings.NewReader("token="+token),
-	)
-
-	request.Header.Set(
-		"Content-Type",
-		"application/x-www-form-urlencoded",
-	)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/verify-email", strings.NewReader("token="+token))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusOK {
-		t.Fatalf(
-			"expected status 200, got %d: %s",
-			recorder.Code,
-			recorder.Body.String(),
-		)
+		t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
 	}
 
 	if !strings.Contains(recorder.Body.String(), "verified successfully") {
@@ -496,7 +360,6 @@ func TestConfirmEmailRejectsInvalidToken(t *testing.T) {
 	handler := NewHandler(
 		&fakeRegistrationService{},
 		verificationService,
-		&fakeEmailSender{},
 		"http://localhost:8080",
 		[]byte("01234567890123456789012345678901"),
 	)
@@ -509,11 +372,7 @@ func TestConfirmEmailRejectsInvalidToken(t *testing.T) {
 		"/api/v1/auth/verify-email",
 		strings.NewReader("token="+strings.Repeat("a", 43)),
 	)
-
-	request.Header.Set(
-		"Content-Type",
-		"application/x-www-form-urlencoded",
-	)
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
@@ -531,7 +390,6 @@ func TestConfirmEmailRejectsUnsupportedContentType(t *testing.T) {
 		"/api/v1/auth/verify-email",
 		strings.NewReader("token="+strings.Repeat("a", 43)),
 	)
-
 	request.Header.Set("Content-Type", "text/plain")
 
 	recorder := httptest.NewRecorder()
@@ -545,18 +403,9 @@ func TestConfirmEmailRejectsUnsupportedContentType(t *testing.T) {
 func TestConfirmEmailRejectsDuplicateTokenFields(t *testing.T) {
 	router := setupRouter(&fakeRegistrationService{})
 
-	body := "token=" + strings.Repeat("a", 43) +
-		"&token=" + strings.Repeat("b", 43)
-
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/verify-email",
-		strings.NewReader(body),
-	)
-	request.Header.Set(
-		"Content-Type",
-		"application/x-www-form-urlencoded",
-	)
+	body := "token=" + strings.Repeat("a", 43) + "&token=" + strings.Repeat("b", 43)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/verify-email", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
@@ -570,16 +419,8 @@ func TestConfirmEmailRejectsUnexpectedFormFields(t *testing.T) {
 	router := setupRouter(&fakeRegistrationService{})
 
 	body := "token=" + strings.Repeat("a", 43) + "&extra=value"
-
-	request := httptest.NewRequest(
-		http.MethodPost,
-		"/api/v1/auth/verify-email",
-		strings.NewReader(body),
-	)
-	request.Header.Set(
-		"Content-Type",
-		"application/x-www-form-urlencoded",
-	)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/verify-email", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, request)
@@ -603,13 +444,7 @@ func TestResendVerificationSuccess(t *testing.T) {
 		token: strings.Repeat("a", 43),
 	}
 
-	emailSender := &fakeEmailSender{}
-
-	router := setupResendRouter(
-		service,
-		verificationService,
-		emailSender,
-	)
+	router := setupResendRouter(service, verificationService)
 
 	request := httptest.NewRequest(
 		http.MethodPost,
@@ -622,11 +457,7 @@ func TestResendVerificationSuccess(t *testing.T) {
 	router.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusAccepted {
-		t.Fatalf(
-			"expected status 202, got %d: %s",
-			recorder.Code,
-			recorder.Body.String(),
-		)
+		t.Fatalf("expected status 202, got %d: %s", recorder.Code, recorder.Body.String())
 	}
 
 	if service.findCalls != 1 {
@@ -634,22 +465,19 @@ func TestResendVerificationSuccess(t *testing.T) {
 	}
 
 	if verificationService.issuedForID != 7 {
-		t.Errorf(
-			"expected token for user ID 7, got %d",
-			verificationService.issuedForID,
-		)
+		t.Errorf("expected token for user ID 7, got %d", verificationService.issuedForID)
 	}
 
-	if emailSender.recipient != "test@example.com" {
-		t.Errorf("unexpected recipient: %s", emailSender.recipient)
+	if verificationService.issuedTo != "test@example.com" {
+		t.Errorf("unexpected recipient: %s", verificationService.issuedTo)
 	}
 
-	if emailSender.firstName != "Test" {
-		t.Errorf("unexpected first name: %s", emailSender.firstName)
+	if verificationService.issuedName != "Test" {
+		t.Errorf("unexpected first name: %s", verificationService.issuedName)
 	}
 
-	if !strings.Contains(emailSender.verificationURL, verificationService.token) {
-		t.Error("verification URL does not contain the issued token")
+	if verificationService.issuedBaseURL != "http://localhost:8080" {
+		t.Errorf("unexpected base URL: %s", verificationService.issuedBaseURL)
 	}
 }
 
@@ -658,31 +486,17 @@ func TestResendVerificationDoesNotRevealIneligibleAccount(t *testing.T) {
 		name string
 		user *users.User
 	}{
-		{
-			name: "unknown account",
-			user: nil,
-		},
-		{
-			name: "no unverified account found",
-			user: nil,
-		},
+		{name: "unknown account", user: nil},
+		{name: "no unverified account found", user: nil},
 	}
 
 	var responseBodies []string
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			service := &fakeRegistrationService{
-				user: tc.user,
-			}
-
-			router := setupResendRouter(
-				service,
-				&fakeVerificationService{
-					token: strings.Repeat("a", 43),
-				},
-				&fakeEmailSender{},
-			)
+			service := &fakeRegistrationService{user: tc.user}
+			verificationService := &fakeVerificationService{}
+			router := setupResendRouter(service, verificationService)
 
 			request := httptest.NewRequest(
 				http.MethodPost,
@@ -695,25 +509,19 @@ func TestResendVerificationDoesNotRevealIneligibleAccount(t *testing.T) {
 			router.ServeHTTP(recorder, request)
 
 			if recorder.Code != http.StatusAccepted {
-				t.Fatalf(
-					"expected status 202, got %d",
-					recorder.Code,
-				)
+				t.Fatalf("expected status 202, got %d", recorder.Code)
 			}
 
-			responseBodies = append(
-				responseBodies,
-				strings.TrimSpace(recorder.Body.String()),
-			)
+			responseBodies = append(responseBodies, strings.TrimSpace(recorder.Body.String()))
+
+			if verificationService.issuedForID != 0 {
+				t.Error("ineligible account must not trigger token issuance")
+			}
 		})
 	}
 
 	if responseBodies[0] != responseBodies[1] {
-		t.Errorf(
-			"account outcomes returned different responses: %q and %q",
-			responseBodies[0],
-			responseBodies[1],
-		)
+		t.Errorf("account outcomes returned different responses: %q and %q", responseBodies[0], responseBodies[1])
 	}
 }
 
@@ -725,14 +533,8 @@ func TestResendVerificationRateLimit(t *testing.T) {
 			Email:     "test@example.com",
 		},
 	}
-
-	router := setupResendRouter(
-		service,
-		&fakeVerificationService{
-			token: strings.Repeat("a", 43),
-		},
-		&fakeEmailSender{},
-	)
+	verificationService := &fakeVerificationService{}
+	router := setupResendRouter(service, verificationService)
 
 	for i := 0; i < resendEmailLimit; i++ {
 		request := httptest.NewRequest(
@@ -746,20 +548,12 @@ func TestResendVerificationRateLimit(t *testing.T) {
 		router.ServeHTTP(recorder, request)
 
 		if recorder.Code != http.StatusAccepted {
-			t.Fatalf(
-				"request %d: expected status 202, got %d",
-				i+1,
-				recorder.Code,
-			)
+			t.Fatalf("request %d: expected status 202, got %d", i+1, recorder.Code)
 		}
 	}
 
 	if service.findCalls != resendEmailLimit {
-		t.Fatalf(
-			"expected %d account lookups, got %d",
-			resendEmailLimit,
-			service.findCalls,
-		)
+		t.Fatalf("expected %d account lookups, got %d", resendEmailLimit, service.findCalls)
 	}
 
 	request := httptest.NewRequest(
@@ -773,18 +567,11 @@ func TestResendVerificationRateLimit(t *testing.T) {
 	router.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusAccepted {
-		t.Fatalf(
-			"expected status 202, got %d: %s",
-			recorder.Code,
-			recorder.Body.String(),
-		)
+		t.Fatalf("expected status 202, got %d: %s", recorder.Code, recorder.Body.String())
 	}
 
 	if service.findCalls != resendEmailLimit {
-		t.Errorf(
-			"rate-limited request should not perform account lookup; got %d lookups",
-			service.findCalls,
-		)
+		t.Errorf("rate-limited request should not perform account lookup; got %d lookups", service.findCalls)
 	}
 }
 
@@ -793,7 +580,6 @@ func TestResendVerificationFailurePaths(t *testing.T) {
 		name      string
 		lookupErr error
 		issueErr  error
-		emailErr  error
 	}{
 		{
 			name:      "account lookup failure",
@@ -802,10 +588,6 @@ func TestResendVerificationFailurePaths(t *testing.T) {
 		{
 			name:     "token issuance failure",
 			issueErr: errors.New("token generation failed"),
-		},
-		{
-			name:     "email delivery failure",
-			emailErr: errors.New("email provider unavailable"),
 		},
 	}
 
@@ -827,15 +609,7 @@ func TestResendVerificationFailurePaths(t *testing.T) {
 				issueErr: tc.issueErr,
 			}
 
-			emailSender := &fakeEmailSender{
-				err: tc.emailErr,
-			}
-
-			router := setupResendRouter(
-				service,
-				verificationService,
-				emailSender,
-			)
+			router := setupResendRouter(service, verificationService)
 
 			request := httptest.NewRequest(
 				http.MethodPost,
@@ -848,19 +622,14 @@ func TestResendVerificationFailurePaths(t *testing.T) {
 			router.ServeHTTP(recorder, request)
 
 			if recorder.Code != http.StatusAccepted {
-				t.Fatalf(
-					"expected status 202, got %d: %s",
-					recorder.Code,
-					recorder.Body.String(),
-				)
+				t.Fatalf("expected status 202, got %d: %s", recorder.Code, recorder.Body.String())
 			}
 
 			body := strings.TrimSpace(recorder.Body.String())
 			responseBodies = append(responseBodies, body)
 
 			if strings.Contains(body, "database unavailable") ||
-				strings.Contains(body, "token generation failed") ||
-				strings.Contains(body, "email provider unavailable") {
+				strings.Contains(body, "token generation failed") {
 				t.Errorf("response exposed an internal error: %s", body)
 			}
 		})
@@ -868,11 +637,7 @@ func TestResendVerificationFailurePaths(t *testing.T) {
 
 	for i := 1; i < len(responseBodies); i++ {
 		if responseBodies[i] != responseBodies[0] {
-			t.Errorf(
-				"failure scenarios returned different responses: %q and %q",
-				responseBodies[0],
-				responseBodies[i],
-			)
+			t.Errorf("failure scenarios returned different responses: %q and %q", responseBodies[0], responseBodies[i])
 		}
 	}
 }
@@ -954,12 +719,8 @@ func TestResendVerificationRejectsInvalidRequests(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			service := &fakeRegistrationService{}
-
-			router := setupResendRouter(
-				service,
-				&fakeVerificationService{},
-				&fakeEmailSender{},
-			)
+			verificationService := &fakeVerificationService{}
+			router := setupResendRouter(service, verificationService)
 
 			request := httptest.NewRequest(
 				http.MethodPost,
@@ -972,19 +733,11 @@ func TestResendVerificationRejectsInvalidRequests(t *testing.T) {
 			router.ServeHTTP(recorder, request)
 
 			if recorder.Code != tc.wantStatus {
-				t.Fatalf(
-					"expected status %d, got %d: %s",
-					tc.wantStatus,
-					recorder.Code,
-					recorder.Body.String(),
-				)
+				t.Fatalf("expected status %d, got %d: %s", tc.wantStatus, recorder.Code, recorder.Body.String())
 			}
 
 			if service.findCalls != 0 {
-				t.Errorf(
-					"invalid request reached account lookup; got %d calls",
-					service.findCalls,
-				)
+				t.Errorf("invalid request reached account lookup; got %d calls", service.findCalls)
 			}
 		})
 	}
@@ -992,12 +745,8 @@ func TestResendVerificationRejectsInvalidRequests(t *testing.T) {
 
 func TestResendVerificationIPRateLimit(t *testing.T) {
 	service := &fakeRegistrationService{}
-
-	router := setupResendRouter(
-		service,
-		&fakeVerificationService{},
-		&fakeEmailSender{},
-	)
+	verificationService := &fakeVerificationService{}
+	router := setupResendRouter(service, verificationService)
 
 	for i := 0; i < resendIPLimit; i++ {
 		body := `{"email":"user` + strconv.Itoa(i) + `@example.com"}`
@@ -1014,24 +763,14 @@ func TestResendVerificationIPRateLimit(t *testing.T) {
 		router.ServeHTTP(recorder, request)
 
 		if recorder.Code != http.StatusAccepted {
-			t.Fatalf(
-				"request %d: expected status 202, got %d: %s",
-				i+1,
-				recorder.Code,
-				recorder.Body.String(),
-			)
+			t.Fatalf("request %d: expected status 202, got %d: %s", i+1, recorder.Code, recorder.Body.String())
 		}
 	}
 
 	if service.findCalls != resendIPLimit {
-		t.Fatalf(
-			"expected %d account lookups, got %d",
-			resendIPLimit,
-			service.findCalls,
-		)
+		t.Fatalf("expected %d account lookups, got %d", resendIPLimit, service.findCalls)
 	}
 
-	// The next request comes from the same IP but uses a new email.
 	request := httptest.NewRequest(
 		http.MethodPost,
 		"/api/v1/auth/resend-verification",
@@ -1044,17 +783,10 @@ func TestResendVerificationIPRateLimit(t *testing.T) {
 	router.ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusTooManyRequests {
-		t.Fatalf(
-			"expected status 429, got %d: %s",
-			recorder.Code,
-			recorder.Body.String(),
-		)
+		t.Fatalf("expected status 429, got %d: %s", recorder.Code, recorder.Body.String())
 	}
 
 	if service.findCalls != resendIPLimit {
-		t.Errorf(
-			"IP-limited request should not perform account lookup; got %d lookups",
-			service.findCalls,
-		)
+		t.Errorf("IP-limited request should not perform account lookup; got %d lookups", service.findCalls)
 	}
 }
