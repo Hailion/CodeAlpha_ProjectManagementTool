@@ -110,16 +110,21 @@ func TestRepositoryIssueAndConsume(t *testing.T) {
 
 	ctx := context.Background()
 	tokenHash := testTokenHash()
+	payload := []byte(fmt.Sprintf("encrypted-test-payload-%d-%d", userID, time.Now().UnixNano()))
 
-	err := repo.Issue(ctx, userID, tokenHash, time.Now().Add(30*time.Minute), []byte("encrypted-test-payload"))
+	err := repo.Issue(ctx, userID, tokenHash, time.Now().Add(30*time.Minute), payload)
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+
 	var outboxCount int
 
 	err = pool.QueryRow(ctx, `
-    SELECT COUNT(*)
-    FROM email_outbox
-    WHERE encrypted_payload = $1
-      AND status = 'pending'
-`, []byte("encrypted-test-payload")).Scan(&outboxCount)
+		SELECT COUNT(*)
+		FROM email_outbox
+		WHERE encrypted_payload = $1
+		  AND status = 'pending'
+	`, payload).Scan(&outboxCount)
 
 	if err != nil {
 		t.Fatalf("count queued email jobs: %v", err)
@@ -128,9 +133,6 @@ func TestRepositoryIssueAndConsume(t *testing.T) {
 	if outboxCount != 1 {
 		t.Fatalf("expected one pending email job, got %d", outboxCount)
 	}
-	// if err != nil {
-	// 	t.Fatalf("issue token: %v", err)
-	// }
 
 	verifiedUserID, err := repo.Consume(ctx, tokenHash)
 	if err != nil {
