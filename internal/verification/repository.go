@@ -23,13 +23,15 @@ func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
 }
 
-// Issue invalidates previous unused tokens and stores a new token hash.
-// The user row is locked to serialize concurrent issuance requests.
+// Issue invalidates previous unused tokens, stores a new token hash,
+// and enqueues its encrypted email payload in one transaction.
+
 func (r *Repository) Issue(
 	ctx context.Context,
 	userID int64,
 	tokenHash string,
 	expiresAt time.Time,
+	encryptedPayload []byte,
 ) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -39,10 +41,34 @@ func (r *Repository) Issue(
 		_ = tx.Rollback(ctx)
 	}()
 
-	// Lock the user first to serialize issuance and consumption.
+	if err := r.IssueTx(ctx, tx, userID, tokenHash, expiresAt, encryptedPayload); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit token issuance transaction: %w", err)
+	}
+
+	return nil
+}
+
+// IssueTx adds the token and email job to an existing transaction.
+// The caller is responsible for committing or rolling back.
+func (r *Repository) IssueTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	userID int64,
+	tokenHash string,
+	expiresAt time.Time,
+	encryptedPayload []byte,
+) error {
+	if len(encryptedPayload) == 0 {
+		return errors.New("encrypted verification email payload is required")
+	}
+
 	var lockedUserID int64
 
-	err = tx.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		SELECT id
 		FROM users
 		WHERE id = $1
@@ -53,39 +79,36 @@ func (r *Repository) Issue(
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUserNotEligible
 	}
-
 	if err != nil {
 		return fmt.Errorf("lock user for token issuance: %w", err)
 	}
 
-	// Invalidate all previous unused tokens.
 	_, err = tx.Exec(ctx, `
 		UPDATE email_verification_tokens
 		SET used_at = NOW()
 		WHERE user_id = $1
 		  AND used_at IS NULL
 	`, userID)
-
 	if err != nil {
 		return fmt.Errorf("invalidate previous verification tokens: %w", err)
 	}
 
-	// Store the new token hash.
 	_, err = tx.Exec(ctx, `
 		INSERT INTO email_verification_tokens (
-			user_id,
-			token_hash,
-			expires_at
+			user_id, token_hash, expires_at
 		)
 		VALUES ($1, $2, $3)
 	`, userID, tokenHash, expiresAt)
-
 	if err != nil {
 		return fmt.Errorf("store verification token: %w", err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit token issuance transaction: %w", err)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO email_outbox (encrypted_payload)
+		VALUES ($1)
+	`, encryptedPayload)
+	if err != nil {
+		return fmt.Errorf("enqueue verification email: %w", err)
 	}
 
 	return nil

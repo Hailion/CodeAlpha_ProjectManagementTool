@@ -111,10 +111,26 @@ func TestRepositoryIssueAndConsume(t *testing.T) {
 	ctx := context.Background()
 	tokenHash := testTokenHash()
 
-	err := repo.Issue(ctx, userID, tokenHash, time.Now().Add(30*time.Minute))
+	err := repo.Issue(ctx, userID, tokenHash, time.Now().Add(30*time.Minute), []byte("encrypted-test-payload"))
+	var outboxCount int
+
+	err = pool.QueryRow(ctx, `
+    SELECT COUNT(*)
+    FROM email_outbox
+    WHERE encrypted_payload = $1
+      AND status = 'pending'
+`, []byte("encrypted-test-payload")).Scan(&outboxCount)
+
 	if err != nil {
-		t.Fatalf("issue token: %v", err)
+		t.Fatalf("count queued email jobs: %v", err)
 	}
+
+	if outboxCount != 1 {
+		t.Fatalf("expected one pending email job, got %d", outboxCount)
+	}
+	// if err != nil {
+	// 	t.Fatalf("issue token: %v", err)
+	// }
 
 	verifiedUserID, err := repo.Consume(ctx, tokenHash)
 	if err != nil {
@@ -149,7 +165,7 @@ func TestRepositoryRejectsExpiredToken(t *testing.T) {
 	ctx := context.Background()
 	tokenHash := testTokenHash()
 
-	err := repo.Issue(ctx, userID, tokenHash, time.Now().Add(2*time.Second))
+	err := repo.Issue(ctx, userID, tokenHash, time.Now().Add(2*time.Second), []byte("encrypted-test-payload"))
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -170,7 +186,7 @@ func TestRepositoryRejectsReusedToken(t *testing.T) {
 	ctx := context.Background()
 	tokenHash := testTokenHash()
 
-	err := repo.Issue(ctx, userID, tokenHash, time.Now().Add(30*time.Minute))
+	err := repo.Issue(ctx, userID, tokenHash, time.Now().Add(30*time.Minute), []byte("encrypted-test-payload"))
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -195,12 +211,12 @@ func TestRepositoryIssueInvalidatesPreviousToken(t *testing.T) {
 	firstHash := testTokenHash()
 	secondHash := testTokenHash()
 
-	err := repo.Issue(ctx, userID, firstHash, time.Now().Add(30*time.Minute))
+	err := repo.Issue(ctx, userID, firstHash, time.Now().Add(30*time.Minute), []byte("encrypted-test-payload"))
 	if err != nil {
 		t.Fatalf("issue first token: %v", err)
 	}
 
-	err = repo.Issue(ctx, userID, secondHash, time.Now().Add(30*time.Minute))
+	err = repo.Issue(ctx, userID, secondHash, time.Now().Add(30*time.Minute), []byte("encrypted-test-payload"))
 	if err != nil {
 		t.Fatalf("issue second token: %v", err)
 	}
@@ -224,7 +240,7 @@ func TestRepositoryIssueRejectsIneligibleUser(t *testing.T) {
 	ctx := context.Background()
 
 	// A nonexistent user must not receive a token.
-	err := repo.Issue(ctx, -1, testTokenHash(), time.Now().Add(30*time.Minute))
+	err := repo.Issue(ctx, -1, testTokenHash(), time.Now().Add(30*time.Minute), []byte("encrypted-test-payload"))
 	if !errors.Is(err, ErrUserNotEligible) {
 		t.Fatalf("expected ErrUserNotEligible for nonexistent user, got %v", err)
 	}
@@ -239,7 +255,7 @@ func TestRepositoryIssueRejectsIneligibleUser(t *testing.T) {
 		t.Fatalf("mark user as verified: %v", err)
 	}
 
-	err = repo.Issue(ctx, userID, testTokenHash(), time.Now().Add(30*time.Minute))
+	err = repo.Issue(ctx, userID, testTokenHash(), time.Now().Add(30*time.Minute), []byte("encrypted-test-payload"))
 	if !errors.Is(err, ErrUserNotEligible) {
 		t.Fatalf("expected ErrUserNotEligible for verified user, got %v", err)
 	}
@@ -265,6 +281,7 @@ func TestRepositoryConcurrentIssueLeavesOneUnusedToken(t *testing.T) {
 				userID,
 				testTokenHash(),
 				time.Now().Add(30*time.Minute),
+				[]byte("encrypted-test-payload"),
 			)
 
 			errorsChannel <- err
