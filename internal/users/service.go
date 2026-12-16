@@ -39,7 +39,7 @@ func NewService(repo UserRepository) *Service {
 	return &Service{repo: repo}
 }
 
-func (s *Service) Register(
+func (s *Service) PrepareRegistration(
 	ctx context.Context,
 	firstName, lastName, email, password string,
 ) (*User, error) {
@@ -48,26 +48,19 @@ func (s *Service) Register(
 	email = strings.ToLower(strings.TrimSpace(email))
 
 	if firstName == "" || lastName == "" {
-		return nil, fmt.Errorf(
-			"%w: first and last name are required",
-			ErrInvalidInput,
-		)
+		return nil, fmt.Errorf("%w: first and last name are required", ErrInvalidInput)
 	}
 
 	if utf8.RuneCountInString(firstName) > maxNameRunes ||
 		utf8.RuneCountInString(lastName) > maxNameRunes {
 		return nil, fmt.Errorf(
 			"%w: each name must be at most %d characters",
-			ErrInvalidInput,
-			maxNameRunes,
+			ErrInvalidInput, maxNameRunes,
 		)
 	}
 
 	if len(email) == 0 || len(email) > maxEmailBytes || !validEmail(email) {
-		return nil, fmt.Errorf(
-			"%w: invalid email address",
-			ErrInvalidInput,
-		)
+		return nil, fmt.Errorf("%w: invalid email address", ErrInvalidInput)
 	}
 
 	if !utf8.ValidString(password) ||
@@ -75,18 +68,14 @@ func (s *Service) Register(
 		len(password) > maxPasswordBytes {
 		return nil, fmt.Errorf(
 			"%w: password must contain at least %d characters and no more than %d bytes",
-			ErrInvalidInput,
-			minPasswordRunes,
-			maxPasswordBytes,
+			ErrInvalidInput, minPasswordRunes, maxPasswordBytes,
 		)
 	}
 
 	_, err := s.repo.GetByEmail(ctx, email)
-
 	if err == nil {
 		return nil, ErrEmailAlreadyExists
 	}
-
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("check existing user: %w", err)
 	}
@@ -95,16 +84,27 @@ func (s *Service) Register(
 		[]byte(password),
 		bcrypt.DefaultCost,
 	)
-
 	if err != nil {
 		return nil, fmt.Errorf("hash password: %w", err)
 	}
 
-	user := &User{
+	return &User{
 		FirstName:    firstName,
 		LastName:     lastName,
 		Email:        email,
 		PasswordHash: string(passwordHash),
+	}, nil
+}
+
+func (s *Service) Register(
+	ctx context.Context,
+	firstName, lastName, email, password string,
+) (*User, error) {
+	user, err := s.PrepareRegistration(
+		ctx, firstName, lastName, email, password,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := s.repo.Create(ctx, user); err != nil {
