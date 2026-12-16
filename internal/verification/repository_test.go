@@ -110,7 +110,7 @@ func TestRepositoryIssueAndConsume(t *testing.T) {
 
 	ctx := context.Background()
 	tokenHash := testTokenHash()
-	payload := []byte(fmt.Sprintf("encrypted-test-payload-%d-%d", userID, time.Now().UnixNano()))
+	payload := fmt.Appendf(nil, "encrypted-test-payload-%d-%d", userID, time.Now().UnixNano())
 
 	err := repo.Issue(ctx, userID, tokenHash, time.Now().Add(30*time.Minute), payload)
 	if err != nil {
