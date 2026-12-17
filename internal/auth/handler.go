@@ -29,6 +29,10 @@ const (
 	resendEmailLimit      = 3
 	resendRateLimitWindow = 15 * time.Minute
 
+	registerIPLimit         = 10
+	registerEmailLimit      = 3
+	registerRateLimitWindow = 15 * time.Minute
+
 	resendAcceptedMessage = "if an eligible account exists, a verification email will be sent"
 )
 
@@ -109,6 +113,24 @@ func (h *Handler) Register(c *gin.Context) {
 		return
 	}
 
+	// Apply IP-based registration rate limiting.
+	clientIP := c.Request.RemoteAddr
+
+	if host, _, err := net.SplitHostPort(clientIP); err == nil {
+		clientIP = host
+	}
+
+	if !h.rateLimiter.Allow(
+		"register:ip:"+clientIP,
+		registerIPLimit,
+		registerRateLimitWindow,
+	) {
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error": "too many registration attempts; try again later",
+		})
+		return
+	}
+
 	c.Request.Body = http.MaxBytesReader(
 		c.Writer,
 		c.Request.Body,
@@ -139,6 +161,20 @@ func (h *Handler) Register(c *gin.Context) {
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": "request body must contain exactly one JSON object",
+		})
+		return
+	}
+
+	// Normalize email before applying email-based registration limiting.
+	emailAddress := strings.ToLower(strings.TrimSpace(request.Email))
+
+	if emailAddress != "" && !h.rateLimiter.Allow(
+		"register:"+resendEmailRateLimitKey(emailAddress, h.rateLimitSecret),
+		registerEmailLimit,
+		registerRateLimitWindow,
+	) {
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error": "too many registration attempts; try again later",
 		})
 		return
 	}

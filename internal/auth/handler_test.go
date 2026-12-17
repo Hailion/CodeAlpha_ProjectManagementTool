@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -15,10 +16,11 @@ import (
 )
 
 type fakeRegistrationService struct {
-	user      *users.User
-	err       error
-	findCalls int
-	findEmail string
+	user          *users.User
+	err           error
+	findCalls     int
+	findEmail     string
+	registerCalls int
 }
 
 func (f *fakeRegistrationService) FindUnverifiedByEmail(
@@ -34,6 +36,7 @@ func (f *fakeRegistrationService) Register(
 	ctx context.Context,
 	firstName, lastName, email, password string,
 ) (*users.User, error) {
+	f.registerCalls++
 	return f.user, f.err
 }
 
@@ -788,5 +791,120 @@ func TestResendVerificationIPRateLimit(t *testing.T) {
 
 	if service.findCalls != resendIPLimit {
 		t.Errorf("IP-limited request should not perform account lookup; got %d lookups", service.findCalls)
+	}
+}
+
+func TestRegisterEmailRateLimit(t *testing.T) {
+	service := &fakeRegistrationService{
+		user: &users.User{ID: 1},
+	}
+
+	router := setupRouter(service)
+
+	body := `{
+		"first_name": "Test",
+		"last_name": "User",
+		"email": "test@example.com",
+		"password": "StrongPassword123!"
+	}`
+
+	for i := 0; i < registerEmailLimit; i++ {
+		request := httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/auth/register",
+			strings.NewReader(body),
+		)
+		request.Header.Set("Content-Type", "application/json")
+
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+
+		if response.Code != http.StatusAccepted {
+			t.Fatalf(
+				"attempt %d: expected status %d, got %d",
+				i+1,
+				http.StatusAccepted,
+				response.Code,
+			)
+		}
+	}
+
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/auth/register",
+		strings.NewReader(body),
+	)
+	request.Header.Set("Content-Type", "application/json")
+
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf(
+			"expected status %d after email limit, got %d",
+			http.StatusTooManyRequests,
+			response.Code,
+		)
+	}
+
+	if service.registerCalls != registerEmailLimit {
+		t.Fatalf(
+			"expected %d registration calls, got %d",
+			registerEmailLimit,
+			service.registerCalls,
+		)
+	}
+}
+
+func TestRegisterIPRateLimit(t *testing.T) {
+	service := &fakeRegistrationService{
+		user: &users.User{ID: 1},
+	}
+
+	router := setupRouter(service)
+
+	for i := 0; i < registerIPLimit+1; i++ {
+		body := fmt.Sprintf(`{
+			"first_name": "Test",
+			"last_name": "User",
+			"email": "test%d@example.com",
+			"password": "StrongPassword123!"
+		}`, i)
+
+		request := httptest.NewRequest(
+			http.MethodPost,
+			"/api/v1/auth/register",
+			strings.NewReader(body),
+		)
+		request.Header.Set("Content-Type", "application/json")
+		request.RemoteAddr = "192.0.2.10:12345"
+
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+
+		if i < registerIPLimit && response.Code != http.StatusAccepted {
+			t.Fatalf(
+				"attempt %d: expected status %d, got %d",
+				i+1,
+				http.StatusAccepted,
+				response.Code,
+			)
+		}
+
+		if i == registerIPLimit && response.Code != http.StatusTooManyRequests {
+			t.Fatalf(
+				"expected status %d after IP limit, got %d",
+				http.StatusTooManyRequests,
+				response.Code,
+			)
+		}
+	}
+
+	if service.registerCalls != registerIPLimit {
+		t.Fatalf(
+			"expected %d registration calls, got %d",
+			registerIPLimit,
+			service.registerCalls,
+		)
 	}
 }
