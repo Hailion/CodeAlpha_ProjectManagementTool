@@ -23,6 +23,8 @@ const (
 var (
 	ErrInvalidInput       = errors.New("invalid input")
 	ErrEmailAlreadyExists = errors.New("email already exists")
+	ErrInvalidCredentials = errors.New("invalid email or password")
+	ErrEmailNotVerified   = errors.New("email address is not verified")
 )
 
 type UserRepository interface {
@@ -181,6 +183,48 @@ func (s *Service) FindUnverifiedByEmail(
 
 	if err != nil {
 		return nil, fmt.Errorf("find unverified user: %w", err)
+	}
+
+	return user, nil
+}
+
+func (s *Service) Authenticate(
+	ctx context.Context,
+	email string,
+	password string,
+) (*User, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+
+	// Do not apply registration password rules to login.
+	// Do not trim or otherwise modify the submitted password.
+	if email == "" || !validEmail(email) ||
+		password == "" || len(password) > maxPasswordBytes {
+		return nil, ErrInvalidCredentials
+	}
+
+	user, err := s.repo.GetByEmail(ctx, email)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrInvalidCredentials
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("find user for authentication: %w", err)
+	}
+
+	if err := bcrypt.CompareHashAndPassword(
+		[]byte(user.PasswordHash),
+		[]byte(password),
+	); err != nil {
+		if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) ||
+			errors.Is(err, bcrypt.ErrPasswordTooLong) {
+			return nil, ErrInvalidCredentials
+		}
+
+		return nil, fmt.Errorf("compare stored password hash: %w", err)
+	}
+
+	if user.EmailVerifiedAt == nil {
+		return nil, ErrEmailNotVerified
 	}
 
 	return user, nil

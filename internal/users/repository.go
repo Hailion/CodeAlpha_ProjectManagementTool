@@ -64,7 +64,8 @@ func (r *Repository) create(
 func (r *Repository) GetByEmail(ctx context.Context, email string) (*User, error) {
 	query := `
 		SELECT id, first_name, last_name, email,
-		       password_hash, created_at, updated_at
+		       password_hash, email_verified_at,
+		       created_at, updated_at
 		FROM users
 		WHERE LOWER(email) = LOWER($1)
 	`
@@ -72,9 +73,14 @@ func (r *Repository) GetByEmail(ctx context.Context, email string) (*User, error
 	user := &User{}
 
 	err := r.db.QueryRow(ctx, query, email).Scan(
-		&user.ID, &user.FirstName, &user.LastName,
-		&user.Email, &user.PasswordHash,
-		&user.CreatedAt, &user.UpdatedAt,
+		&user.ID,
+		&user.FirstName,
+		&user.LastName,
+		&user.Email,
+		&user.PasswordHash,
+		&user.EmailVerifiedAt,
+		&user.CreatedAt,
+		&user.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
