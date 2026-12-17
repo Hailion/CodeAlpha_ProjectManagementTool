@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -40,8 +41,14 @@ func run() error {
 		os.Getenv("RATE_LIMIT_SECRET"),
 		os.Getenv("OUTBOX_ENCRYPTION_KEY"),
 	)
+
 	if err != nil {
 		return fmt.Errorf("application configuration: %w", err)
+	}
+
+	tokenManager, err := newTokenManagerFromEnv()
+	if err != nil {
+		return err
 	}
 
 	if appConfig.Environment == "production" {
@@ -115,6 +122,12 @@ func run() error {
 		appConfig.RateLimitSecret,
 	)
 
+	loginHandler := auth.NewLoginHandler(
+		userService,
+		tokenManager,
+		appConfig.RateLimitSecret,
+	)
+
 	router.POST("/api/v1/auth/register", authHandler.Register)
 	router.POST(
 		"/api/v1/auth/resend-verification",
@@ -122,6 +135,7 @@ func run() error {
 	)
 	router.GET("/api/v1/auth/verify-email", authHandler.VerifyEmailPage)
 	router.POST("/api/v1/auth/verify-email", authHandler.ConfirmEmail)
+	router.POST("/api/v1/auth/login", loginHandler.Login)
 
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
@@ -194,4 +208,38 @@ func run() error {
 	}
 
 	return nil
+}
+
+func newTokenManagerFromEnv() (*auth.TokenManager, error) {
+	encodedSecret := strings.TrimSpace(os.Getenv("JWT_SECRET"))
+
+	secret, err := base64.StdEncoding.DecodeString(encodedSecret)
+	if err != nil {
+		return nil, fmt.Errorf("JWT_SECRET must be valid Base64")
+	}
+
+	if len(secret) != 32 {
+		return nil, fmt.Errorf("JWT_SECRET must decode to exactly 32 bytes")
+	}
+
+	ttlValue := strings.TrimSpace(os.Getenv("JWT_ACCESS_TOKEN_TTL"))
+	if ttlValue == "" {
+		ttlValue = "15m"
+	}
+
+	ttl, err := time.ParseDuration(ttlValue)
+	if err != nil {
+		return nil, fmt.Errorf("invalid JWT_ACCESS_TOKEN_TTL: %w", err)
+	}
+
+	tokenManager, err := auth.NewTokenManager(
+		secret,
+		"project-management-tool",
+		ttl,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("initialize JWT token manager: %w", err)
+	}
+
+	return tokenManager, nil
 }
