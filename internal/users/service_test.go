@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
@@ -303,5 +304,162 @@ func TestFindUnverifiedByEmailRejectsInvalidEmail(t *testing.T) {
 
 	if !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput, got %v", err)
+	}
+}
+
+func TestAuthenticateSuccess(t *testing.T) {
+	password := "Correct-Horse-Battery!"
+
+	hash, err := bcrypt.GenerateFromPassword(
+		[]byte(password),
+		bcrypt.DefaultCost,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	verifiedAt := time.Now()
+
+	expectedUser := &User{
+		ID:              1,
+		Email:           "haile@example.com",
+		PasswordHash:    string(hash),
+		EmailVerifiedAt: &verifiedAt,
+	}
+
+	service := NewService(&fakeUserRepository{
+		user: expectedUser,
+	})
+
+	user, err := service.Authenticate(
+		context.Background(),
+		" HAILE@EXAMPLE.COM ",
+		password,
+	)
+
+	if err != nil {
+		t.Fatalf("expected authentication success, got %v", err)
+	}
+
+	if user.ID != expectedUser.ID {
+		t.Fatalf("expected user ID %d, got %d", expectedUser.ID, user.ID)
+	}
+}
+
+func TestAuthenticateRejectsUnknownEmail(t *testing.T) {
+	service := NewService(&fakeUserRepository{})
+
+	_, err := service.Authenticate(
+		context.Background(),
+		"unknown@example.com",
+		"Correct-Horse-Battery!",
+	)
+
+	if !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+	}
+}
+
+func TestAuthenticateRejectsWrongPassword(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword(
+		[]byte("Correct-Horse-Battery!"),
+		bcrypt.DefaultCost,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	verifiedAt := time.Now()
+
+	service := NewService(&fakeUserRepository{
+		user: &User{
+			ID:              1,
+			Email:           "haile@example.com",
+			PasswordHash:    string(hash),
+			EmailVerifiedAt: &verifiedAt,
+		},
+	})
+
+	_, err = service.Authenticate(
+		context.Background(),
+		"haile@example.com",
+		"Wrong-Password-Here!",
+	)
+
+	if !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+	}
+}
+
+func TestAuthenticateRejectsUnverifiedEmail(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword(
+		[]byte("Correct-Horse-Battery!"),
+		bcrypt.DefaultCost,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	service := NewService(&fakeUserRepository{
+		user: &User{
+			ID:           1,
+			Email:        "haile@example.com",
+			PasswordHash: string(hash),
+		},
+	})
+
+	_, err = service.Authenticate(
+		context.Background(),
+		"haile@example.com",
+		"Correct-Horse-Battery!",
+	)
+
+	if !errors.Is(err, ErrEmailNotVerified) {
+		t.Fatalf("expected ErrEmailNotVerified, got %v", err)
+	}
+}
+
+func TestAuthenticateRejectsInvalidInput(t *testing.T) {
+	service := NewService(&fakeUserRepository{})
+
+	tests := []struct {
+		name     string
+		email    string
+		password string
+	}{
+		{
+			name:     "empty email",
+			email:    "",
+			password: "Correct-Horse-Battery!",
+		},
+		{
+			name:     "invalid email",
+			email:    "invalid-email",
+			password: "Correct-Horse-Battery!",
+		},
+		{
+			name:     "empty password",
+			email:    "haile@example.com",
+			password: "",
+		},
+		{
+			name:     "password exceeding bcrypt limit",
+			email:    "haile@example.com",
+			password: strings.Repeat("a", 73),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := service.Authenticate(
+				context.Background(),
+				tt.email,
+				tt.password,
+			)
+
+			if !errors.Is(err, ErrInvalidCredentials) {
+				t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+			}
+		})
 	}
 }
