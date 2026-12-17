@@ -139,7 +139,16 @@ func TestTokenManagerRejectsTamperedToken(t *testing.T) {
 		t.Fatalf("issue token: %v", err)
 	}
 
-	tampered := token[:len(token)-1] + "x"
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("expected JWT to contain 3 parts, got %d", len(parts))
+	}
+
+	// Modify the payload while keeping the original signature.
+	parts[1] = parts[1][:len(parts[1])-1] +
+		map[bool]string{true: "A", false: "B"}[parts[1][len(parts[1])-1] != 'A']
+
+	tampered := strings.Join(parts, ".")
 
 	_, err = manager.Validate(tampered)
 
