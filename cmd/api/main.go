@@ -20,6 +20,7 @@ import (
 	"github.com/hailion/codealpha-project-management-tool/internal/config"
 	"github.com/hailion/codealpha-project-management-tool/internal/database"
 	"github.com/hailion/codealpha-project-management-tool/internal/email"
+	"github.com/hailion/codealpha-project-management-tool/internal/projects"
 	"github.com/hailion/codealpha-project-management-tool/internal/users"
 	"github.com/hailion/codealpha-project-management-tool/internal/verification"
 )
@@ -70,6 +71,10 @@ func run() error {
 
 	userRepository := users.NewRepository(db)
 	userService := users.NewService(userRepository)
+
+	projectRepository := projects.NewRepository(db)
+	projectService := projects.NewService(projectRepository)
+	projectHandler := projects.NewHandler(projectService)
 
 	verificationRepository := verification.NewRepository(db)
 	verificationService := verification.NewService(
@@ -136,6 +141,16 @@ func run() error {
 	router.GET("/api/v1/auth/verify-email", authHandler.VerifyEmailPage)
 	router.POST("/api/v1/auth/verify-email", authHandler.ConfirmEmail)
 	router.POST("/api/v1/auth/login", loginHandler.Login)
+
+	authenticated := router.Group("/api/v1")
+	authenticated.Use(auth.RequireAuthentication(tokenManager))
+
+	projectRoutes := authenticated.Group("/projects")
+	projectRoutes.POST("", projectHandler.Create)
+	projectRoutes.GET("", projectHandler.List)
+	projectRoutes.GET("/:id", projectHandler.Get)
+	projectRoutes.PUT("/:id", projectHandler.Update)
+	projectRoutes.DELETE("/:id", projectHandler.Delete)
 
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
