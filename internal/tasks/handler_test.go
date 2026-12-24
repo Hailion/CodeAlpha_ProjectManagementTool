@@ -286,6 +286,38 @@ func TestTaskHandlerListUsesAuthenticatedOwnerAndPagination(t *testing.T) {
 	}
 }
 
+func TestTaskHandlerListReturnsNotFoundForInaccessibleProject(t *testing.T) {
+	service := &mockTaskService{
+		listFunc: func(
+			_ context.Context,
+			_, _ int64,
+			_ ListTasksInput,
+		) ([]Task, error) {
+			return nil, ErrNotFound
+		},
+	}
+
+	router, manager := newTaskHandlerTestRouter(t, service)
+	token := taskAuthToken(t, manager, 42)
+
+	response := performTaskRequest(
+		router,
+		http.MethodGet,
+		"/projects/10/tasks",
+		token,
+		"",
+	)
+
+	if response.Code != http.StatusNotFound {
+		t.Fatalf(
+			"status = %d, want %d; body: %s",
+			response.Code,
+			http.StatusNotFound,
+			response.Body.String(),
+		)
+	}
+}
+
 func TestTaskHandlerListUsesDefaultPagination(t *testing.T) {
 	service := &mockTaskService{
 		listFunc: func(
