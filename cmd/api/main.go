@@ -21,6 +21,7 @@ import (
 	"github.com/hailion/codealpha-project-management-tool/internal/database"
 	"github.com/hailion/codealpha-project-management-tool/internal/email"
 	"github.com/hailion/codealpha-project-management-tool/internal/projects"
+	"github.com/hailion/codealpha-project-management-tool/internal/tasks"
 	"github.com/hailion/codealpha-project-management-tool/internal/users"
 	"github.com/hailion/codealpha-project-management-tool/internal/verification"
 )
@@ -75,6 +76,10 @@ func run() error {
 	projectRepository := projects.NewRepository(db)
 	projectService := projects.NewService(projectRepository)
 	projectHandler := projects.NewHandler(projectService)
+
+	taskRepository := tasks.NewRepository(db)
+	taskService := tasks.NewService(taskRepository)
+	taskHandler := tasks.NewHandler(taskService)
 
 	verificationRepository := verification.NewRepository(db)
 	verificationService := verification.NewService(
@@ -151,6 +156,13 @@ func run() error {
 	projectRoutes.GET("/:id", projectHandler.Get)
 	projectRoutes.PUT("/:id", projectHandler.Update)
 	projectRoutes.DELETE("/:id", projectHandler.Delete)
+
+	// Task routes
+	projectRoutes.POST("/:id/tasks", taskHandler.Create)
+	projectRoutes.GET("/:id/tasks", taskHandler.List)
+	projectRoutes.GET("/:id/tasks/:taskId", taskHandler.Get)
+	projectRoutes.PUT("/:id/tasks/:taskId", taskHandler.Update)
+	projectRoutes.DELETE("/:id/tasks/:taskId", taskHandler.Delete)
 
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
