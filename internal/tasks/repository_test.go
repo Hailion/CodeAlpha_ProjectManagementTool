@@ -398,19 +398,15 @@ func TestRepositoryListPaginationAndOwnership(t *testing.T) {
 		t.Fatalf("second page length = %d, want 1", len(nextPage))
 	}
 
-	unauthorized, err := repo.ListByProjectAndOwner(
+	_, err = repo.ListByProjectAndOwner(
 		ctx,
 		projectID,
 		otherOwnerID,
 		20,
 		0,
 	)
-	if err != nil {
-		t.Fatalf("list with another owner: %v", err)
-	}
-
-	if len(unauthorized) != 0 {
-		t.Errorf("expected no tasks for another owner, got %d", len(unauthorized))
+	if !errors.Is(err, pgx.ErrNoRows) {
+		t.Errorf("list with another owner: error = %v, want %v", err, pgx.ErrNoRows)
 	}
 }
 

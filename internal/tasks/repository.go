@@ -91,6 +91,23 @@ func (r *Repository) ListByProjectAndOwner(
 		return nil, fmt.Errorf("list tasks: offset cannot be negative")
 	}
 
+	var authorized bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM projects
+			WHERE id = $1
+			  AND owner_id = $2
+		)
+	`, projectID, ownerID).Scan(&authorized)
+	if err != nil {
+		return nil, fmt.Errorf("check project ownership: %w", err)
+	}
+
+	if !authorized {
+		return nil, fmt.Errorf("list tasks: %w", pgx.ErrNoRows)
+	}
+
 	query := `
 		SELECT
 			t.id,
@@ -103,16 +120,12 @@ func (r *Repository) ListByProjectAndOwner(
 			t.created_at,
 			t.updated_at
 		FROM tasks t
-		INNER JOIN projects p
-			ON p.id = t.project_id
 		WHERE t.project_id = $1
-		  AND p.owner_id = $2
 		ORDER BY t.created_at DESC, t.id DESC
-		LIMIT $3
-		OFFSET $4
+		LIMIT $2 OFFSET $3
 	`
 
-	rows, err := r.db.Query(ctx, query, projectID, ownerID, limit, offset)
+	rows, err := r.db.Query(ctx, query, projectID, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("list tasks: %w", err)
 	}
@@ -123,14 +136,14 @@ func (r *Repository) ListByProjectAndOwner(
 	for rows.Next() {
 		task, err := scanTask(rows)
 		if err != nil {
-			return nil, fmt.Errorf("scan task: %w", err)
+			return nil, fmt.Errorf("list tasks: %w", err)
 		}
 
 		tasks = append(tasks, *task)
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate tasks: %w", err)
+		return nil, fmt.Errorf("list tasks: %w", err)
 	}
 
 	return tasks, nil
