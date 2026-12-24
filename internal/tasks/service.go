@@ -180,6 +180,10 @@ func (s *Service) List(
 		offset,
 	)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("%w: project", ErrNotFound)
+		}
+
 		return nil, fmt.Errorf("list tasks: %w", err)
 	}
 

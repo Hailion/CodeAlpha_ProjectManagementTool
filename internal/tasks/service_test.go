@@ -459,6 +459,32 @@ func TestServiceListRepositoryError(t *testing.T) {
 	require.ErrorIs(t, err, repositoryError)
 }
 
+func TestServiceListTranslatesMissingProject(t *testing.T) {
+	repo := &mockTaskRepository{
+		listFn: func(
+			_ context.Context,
+			_ int64,
+			_ int64,
+			_ int,
+			_ int,
+		) ([]Task, error) {
+			return nil, pgx.ErrNoRows
+		},
+	}
+
+	service := NewService(repo)
+
+	result, err := service.List(
+		context.Background(),
+		20,
+		10,
+		ListTasksInput{},
+	)
+
+	require.ErrorIs(t, err, ErrNotFound)
+	require.Nil(t, result)
+}
+
 func TestServiceGet(t *testing.T) {
 	expectedTask := &Task{
 		ID:        30,
