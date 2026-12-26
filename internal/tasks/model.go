@@ -96,6 +96,7 @@ func (d *Date) UnmarshalJSON(data []byte) error {
 type Task struct {
 	ID          int64        `json:"id"`
 	ProjectID   int64        `json:"project_id"`
+	AssigneeID  *int64       `json:"assignee_id"`
 	Title       string       `json:"title"`
 	Description *string      `json:"description"`
 	Status      TaskStatus   `json:"status"`

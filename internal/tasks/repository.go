@@ -17,7 +17,31 @@ func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
 }
 
+// IsAssigneeAssignable reports whether the specified user exists
+// and has verified their email address.
+func (r *Repository) IsAssigneeAssignable(
+	ctx context.Context,
+	userID int64,
+) (bool, error) {
+	var assignable bool
+
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM users
+			WHERE id = $1
+			  AND email_verified_at IS NOT NULL
+		)
+	`, userID).Scan(&assignable)
+	if err != nil {
+		return false, fmt.Errorf("check assignee eligibility: %w", err)
+	}
+
+	return assignable, nil
+}
+
 // Create inserts a task only when the specified project belongs to ownerID.
+// A non-null assignee must be an existing, email-verified user.
 func (r *Repository) Create(
 	ctx context.Context,
 	task *Task,
@@ -26,6 +50,7 @@ func (r *Repository) Create(
 	query := `
 		INSERT INTO tasks (
 			project_id,
+			assignee_id,
 			title,
 			description,
 			status,
@@ -38,13 +63,24 @@ func (r *Repository) Create(
 			$4,
 			$5,
 			$6,
-			$7
+			$7,
+			$8
 		FROM projects p
 		WHERE p.id = $1
 		  AND p.owner_id = $2
+		  AND (
+			$3::BIGINT IS NULL
+			OR EXISTS (
+				SELECT 1
+				FROM users u
+				WHERE u.id = $3
+				  AND u.email_verified_at IS NOT NULL
+			)
+		  )
 		RETURNING
 			id,
 			project_id,
+			assignee_id,
 			title,
 			description,
 			status,
@@ -59,6 +95,7 @@ func (r *Repository) Create(
 		query,
 		task.ProjectID,
 		ownerID,
+		nullableInt8(task.AssigneeID),
 		task.Title,
 		nullableText(task.Description),
 		string(task.Status),
@@ -112,6 +149,7 @@ func (r *Repository) ListByProjectAndOwner(
 		SELECT
 			t.id,
 			t.project_id,
+			t.assignee_id,
 			t.title,
 			t.description,
 			t.status,
@@ -161,6 +199,7 @@ func (r *Repository) GetByIDAndProjectAndOwner(
 		SELECT
 			t.id,
 			t.project_id,
+			t.assignee_id,
 			t.title,
 			t.description,
 			t.status,
@@ -187,6 +226,7 @@ func (r *Repository) GetByIDAndProjectAndOwner(
 }
 
 // Update modifies a task only when its parent project belongs to ownerID.
+// A non-null assignee must be an existing, email-verified user.
 func (r *Repository) Update(
 	ctx context.Context,
 	task *Task,
@@ -194,20 +234,31 @@ func (r *Repository) Update(
 ) error {
 	query := `
 		UPDATE tasks t
-		SET title = $4,
-			description = $5,
-			status = $6,
-			priority = $7,
-			due_date = $8,
+		SET assignee_id = $4,
+			title = $5,
+			description = $6,
+			status = $7,
+			priority = $8,
+			due_date = $9,
 			updated_at = NOW()
 		FROM projects p
 		WHERE t.id = $1
 		  AND t.project_id = $2
 		  AND p.id = t.project_id
 		  AND p.owner_id = $3
+		  AND (
+			$4::BIGINT IS NULL
+			OR EXISTS (
+				SELECT 1
+				FROM users u
+				WHERE u.id = $4
+				  AND u.email_verified_at IS NOT NULL
+			)
+		  )
 		RETURNING
 			t.id,
 			t.project_id,
+			t.assignee_id,
 			t.title,
 			t.description,
 			t.status,
@@ -223,6 +274,7 @@ func (r *Repository) Update(
 		task.ID,
 		task.ProjectID,
 		ownerID,
+		nullableInt8(task.AssigneeID),
 		task.Title,
 		nullableText(task.Description),
 		string(task.Status),
@@ -272,12 +324,14 @@ func (r *Repository) Delete(
 func scanTask(row pgx.Row) (*Task, error) {
 	task := &Task{}
 
+	var assigneeID pgtype.Int8
 	var description pgtype.Text
 	var dueDate pgtype.Date
 
 	err := row.Scan(
 		&task.ID,
 		&task.ProjectID,
+		&assigneeID,
 		&task.Title,
 		&description,
 		&task.Status,
@@ -290,6 +344,10 @@ func scanTask(row pgx.Row) (*Task, error) {
 		return nil, err
 	}
 
+	if assigneeID.Valid {
+		task.AssigneeID = &assigneeID.Int64
+	}
+
 	if description.Valid {
 		task.Description = &description.String
 	}
@@ -300,6 +358,17 @@ func scanTask(row pgx.Row) (*Task, error) {
 	}
 
 	return task, nil
+}
+
+func nullableInt8(value *int64) pgtype.Int8 {
+	if value == nil {
+		return pgtype.Int8{}
+	}
+
+	return pgtype.Int8{
+		Int64: *value,
+		Valid: true,
+	}
 }
 
 func nullableText(value *string) pgtype.Text {
