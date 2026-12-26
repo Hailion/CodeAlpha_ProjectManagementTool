@@ -14,11 +14,22 @@ import (
 )
 
 type mockTaskRepository struct {
-	createFn func(context.Context, *Task, int64) error
-	listFn   func(context.Context, int64, int64, int, int) ([]Task, error)
-	getFn    func(context.Context, int64, int64, int64) (*Task, error)
-	updateFn func(context.Context, *Task, int64) error
-	deleteFn func(context.Context, int64, int64, int64) (bool, error)
+	createFn               func(context.Context, *Task, int64) error
+	listFn                 func(context.Context, int64, int64, int, int) ([]Task, error)
+	getFn                  func(context.Context, int64, int64, int64) (*Task, error)
+	updateFn               func(context.Context, *Task, int64) error
+	deleteFn               func(context.Context, int64, int64, int64) (bool, error)
+	isAssigneeAssignableFn func(context.Context, int64) (bool, error)
+}
+
+func (m *mockTaskRepository) IsAssigneeAssignable(
+	ctx context.Context,
+	userID int64,
+) (bool, error) {
+	if m.isAssigneeAssignableFn != nil {
+		return m.isAssigneeAssignableFn(ctx, userID)
+	}
+	return false, errors.New("unexpected IsAssigneeAssignable call")
 }
 
 func (m *mockTaskRepository) Create(
@@ -745,6 +756,213 @@ func stringPointer(value string) *string {
 	return &value
 }
 
+func int64Pointer(value int64) *int64 {
+	return &value
+}
+
 var _ taskRepository = (*mockTaskRepository)(nil)
 
 var _ = assert.Equal
+
+func TestServiceCreateAssigneeValidation(t *testing.T) {
+	verifiedAssigneeID := int64(50)
+	unverifiedAssigneeID := int64(51)
+	nonexistentAssigneeID := int64(52)
+
+	tests := []struct {
+		name          string
+		assigneeID    *int64
+		assignable    bool
+		lookupError   error
+		expectedError error
+	}{
+		{
+			name:       "accepts verified assignee",
+			assigneeID: &verifiedAssigneeID,
+			assignable: true,
+		},
+		{
+			name:          "rejects unverified assignee",
+			assigneeID:    &unverifiedAssigneeID,
+			expectedError: ErrInvalidInput,
+		},
+		{
+			name:          "rejects nonexistent assignee",
+			assigneeID:    &nonexistentAssigneeID,
+			expectedError: ErrInvalidInput,
+		},
+		{
+			name:          "rejects zero assignee ID",
+			assigneeID:    int64Pointer(0),
+			expectedError: ErrInvalidInput,
+		},
+		{
+			name:          "rejects negative assignee ID",
+			assigneeID:    int64Pointer(-1),
+			expectedError: ErrInvalidInput,
+		},
+		{
+			name:        "propagates eligibility lookup error",
+			assigneeID:  &verifiedAssigneeID,
+			lookupError: errors.New("database unavailable"),
+		},
+		{
+			name: "allows task without assignee",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lookupCalled := false
+			createCalled := false
+
+			repo := &mockTaskRepository{
+				isAssigneeAssignableFn: func(
+					_ context.Context,
+					userID int64,
+				) (bool, error) {
+					lookupCalled = true
+					require.NotNil(t, tt.assigneeID)
+					require.Equal(t, *tt.assigneeID, userID)
+					return tt.assignable, tt.lookupError
+				},
+				createFn: func(
+					_ context.Context,
+					task *Task,
+					ownerID int64,
+				) error {
+					createCalled = true
+					require.Equal(t, int64(10), ownerID)
+					require.Equal(t, tt.assigneeID, task.AssigneeID)
+					return nil
+				},
+			}
+
+			service := NewService(repo)
+			task, err := service.Create(
+				context.Background(),
+				20,
+				10,
+				CreateTaskInput{
+					Title:      "Assignment test",
+					AssigneeID: tt.assigneeID,
+				},
+			)
+
+			if tt.expectedError != nil {
+				require.Error(t, err)
+				require.ErrorIs(t, err, tt.expectedError)
+				require.Nil(t, task)
+				require.False(t, createCalled)
+				return
+			}
+
+			if tt.lookupError != nil {
+				require.Error(t, err)
+				require.ErrorIs(t, err, tt.lookupError)
+				require.Nil(t, task)
+				require.False(t, createCalled)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, task)
+			require.True(t, createCalled)
+			require.Equal(t, tt.assigneeID, task.AssigneeID)
+			require.Equal(t, tt.assigneeID != nil, lookupCalled)
+		})
+	}
+}
+
+func TestServiceUpdateAssigneeValidation(t *testing.T) {
+	verifiedAssigneeID := int64(50)
+	unverifiedAssigneeID := int64(51)
+
+	tests := []struct {
+		name          string
+		assigneeID    *int64
+		assignable    bool
+		expectedError error
+	}{
+		{
+			name:       "accepts verified assignee",
+			assigneeID: &verifiedAssigneeID,
+			assignable: true,
+		},
+		{
+			name:          "rejects unverified assignee",
+			assigneeID:    &unverifiedAssigneeID,
+			expectedError: ErrInvalidInput,
+		},
+		{
+			name:          "rejects zero assignee ID",
+			assigneeID:    int64Pointer(0),
+			expectedError: ErrInvalidInput,
+		},
+		{
+			name:          "rejects negative assignee ID",
+			assigneeID:    int64Pointer(-1),
+			expectedError: ErrInvalidInput,
+		},
+		{
+			name: "clears assignment when nil",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lookupCalled := false
+			updateCalled := false
+
+			repo := &mockTaskRepository{
+				isAssigneeAssignableFn: func(
+					_ context.Context,
+					userID int64,
+				) (bool, error) {
+					lookupCalled = true
+					require.NotNil(t, tt.assigneeID)
+					require.Equal(t, *tt.assigneeID, userID)
+					return tt.assignable, nil
+				},
+				updateFn: func(
+					_ context.Context,
+					task *Task,
+					ownerID int64,
+				) error {
+					updateCalled = true
+					require.Equal(t, int64(10), ownerID)
+					require.Equal(t, int64(30), task.ID)
+					require.Equal(t, tt.assigneeID, task.AssigneeID)
+					return nil
+				},
+			}
+
+			service := NewService(repo)
+			task, err := service.Update(
+				context.Background(),
+				30,
+				20,
+				10,
+				UpdateTaskInput{
+					Title:      "Updated task",
+					Status:     TaskStatusInProgress,
+					Priority:   TaskPriorityHigh,
+					AssigneeID: tt.assigneeID,
+				},
+			)
+
+			if tt.expectedError != nil {
+				require.ErrorIs(t, err, tt.expectedError)
+				require.Nil(t, task)
+				require.False(t, updateCalled)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, task)
+			require.True(t, updateCalled)
+			require.Equal(t, tt.assigneeID, task.AssigneeID)
+			require.Equal(t, tt.assigneeID != nil, lookupCalled)
+		})
+	}
+}

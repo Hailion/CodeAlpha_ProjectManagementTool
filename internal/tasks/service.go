@@ -22,6 +22,8 @@ const (
 )
 
 type taskRepository interface {
+	IsAssigneeAssignable(ctx context.Context, userID int64) (bool, error)
+
 	Create(ctx context.Context, task *Task, ownerID int64) error
 
 	ListByProjectAndOwner(
@@ -63,6 +65,7 @@ type CreateTaskInput struct {
 	Status      TaskStatus   `json:"status"`
 	Priority    TaskPriority `json:"priority"`
 	DueDate     *Date        `json:"due_date"`
+	AssigneeID  *int64       `json:"assignee_id"`
 }
 
 type UpdateTaskInput struct {
@@ -71,6 +74,7 @@ type UpdateTaskInput struct {
 	Status      TaskStatus   `json:"status"`
 	Priority    TaskPriority `json:"priority"`
 	DueDate     *Date        `json:"due_date"`
+	AssigneeID  *int64       `json:"assignee_id"`
 }
 
 type ListTasksInput struct {
@@ -114,8 +118,13 @@ func (s *Service) Create(
 		return nil, err
 	}
 
+	if err := s.validateAssignee(ctx, input.AssigneeID); err != nil {
+		return nil, err
+	}
+
 	task := &Task{
 		ProjectID:   projectID,
+		AssigneeID:  input.AssigneeID,
 		Title:       title,
 		Description: normalizeDescription(input.Description),
 		Status:      status,
@@ -125,6 +134,20 @@ func (s *Service) Create(
 
 	if err := s.repo.Create(ctx, task, ownerID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			if task.AssigneeID != nil {
+				assignable, checkErr := s.repo.IsAssigneeAssignable(ctx, *task.AssigneeID)
+				if checkErr != nil {
+					return nil, fmt.Errorf("recheck assignee eligibility: %w", checkErr)
+				}
+
+				if !assignable {
+					return nil, fmt.Errorf(
+						"%w: assignee does not exist or has not verified their email",
+						ErrInvalidInput,
+					)
+				}
+			}
+
 			return nil, fmt.Errorf("%w: project", ErrNotFound)
 		}
 
@@ -246,9 +269,14 @@ func (s *Service) Update(
 		return nil, err
 	}
 
+	if err := s.validateAssignee(ctx, input.AssigneeID); err != nil {
+		return nil, err
+	}
+
 	task := &Task{
 		ID:          taskID,
 		ProjectID:   projectID,
+		AssigneeID:  input.AssigneeID,
 		Title:       title,
 		Description: normalizeDescription(input.Description),
 		Status:      input.Status,
@@ -284,6 +312,35 @@ func (s *Service) Delete(
 
 	if !deleted {
 		return fmt.Errorf("%w: task", ErrNotFound)
+	}
+
+	return nil
+}
+
+// validateAssignee ensures an assigned user exists and has a verified email.
+// The repository also enforces this condition in the actual write query.
+func (s *Service) validateAssignee(
+	ctx context.Context,
+	assigneeID *int64,
+) error {
+	if assigneeID == nil {
+		return nil
+	}
+
+	if *assigneeID <= 0 {
+		return fmt.Errorf("%w: assignee ID must be positive", ErrInvalidInput)
+	}
+
+	assignable, err := s.repo.IsAssigneeAssignable(ctx, *assigneeID)
+	if err != nil {
+		return fmt.Errorf("validate assignee: %w", err)
+	}
+
+	if !assignable {
+		return fmt.Errorf(
+			"%w: assignee does not exist or has not verified their email",
+			ErrInvalidInput,
+		)
 	}
 
 	return nil
