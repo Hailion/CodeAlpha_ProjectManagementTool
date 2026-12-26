@@ -679,3 +679,191 @@ func TestTaskHandlerMapsServiceErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskHandlerCreateWithAssignee(t *testing.T) {
+	assigneeID := int64(50)
+
+	service := &mockTaskService{
+		createFunc: func(
+			_ context.Context,
+			projectID, ownerID int64,
+			input CreateTaskInput,
+		) (*Task, error) {
+			if input.AssigneeID == nil {
+				t.Fatal("assignee_id was not forwarded")
+			}
+			if *input.AssigneeID != assigneeID {
+				t.Fatalf("assignee_id = %d, want %d",
+					*input.AssigneeID, assigneeID)
+			}
+
+			return &Task{
+				ID:         1,
+				ProjectID:  projectID,
+				AssigneeID: input.AssigneeID,
+				Title:      input.Title,
+				Status:     TaskStatusTodo,
+				Priority:   TaskPriorityMedium,
+			}, nil
+		},
+	}
+
+	router, manager := newTaskHandlerTestRouter(t, service)
+	token := taskAuthToken(t, manager, 42)
+
+	response := performTaskRequest(
+		router,
+		http.MethodPost,
+		"/projects/10/tasks",
+		token,
+		`{"title":"Assigned task","assignee_id":50}`,
+	)
+
+	if response.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d; body: %s",
+			response.Code, http.StatusCreated, response.Body.String())
+	}
+
+	var task Task
+	if err := json.Unmarshal(response.Body.Bytes(), &task); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	if task.AssigneeID == nil || *task.AssigneeID != assigneeID {
+		t.Fatalf("response assignee_id = %v, want %d",
+			task.AssigneeID, assigneeID)
+	}
+}
+
+func TestTaskHandlerUpdateAssignee(t *testing.T) {
+	assigneeID := int64(75)
+
+	tests := []struct {
+		name       string
+		body       string
+		expectedID *int64
+	}{
+		{
+			name:       "assigns task",
+			body:       `{"title":"Updated task","assignee_id":75}`,
+			expectedID: &assigneeID,
+		},
+		{
+			name:       "clears assignment",
+			body:       `{"title":"Updated task","assignee_id":null}`,
+			expectedID: nil,
+		},
+		{
+			name:       "clears omitted assignment",
+			body:       `{"title":"Updated task"}`,
+			expectedID: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := &mockTaskService{
+				updateFunc: func(
+					_ context.Context,
+					taskID, projectID, ownerID int64,
+					input UpdateTaskInput,
+				) (*Task, error) {
+					if input.AssigneeID == nil {
+						if tt.expectedID != nil {
+							t.Fatal("expected assignee ID, got nil")
+						}
+					} else if tt.expectedID == nil ||
+						*input.AssigneeID != *tt.expectedID {
+						t.Fatalf("assignee_id = %d, expected %v",
+							*input.AssigneeID, tt.expectedID)
+					}
+
+					return &Task{
+						ID:         taskID,
+						ProjectID:  projectID,
+						AssigneeID: input.AssigneeID,
+						Title:      input.Title,
+					}, nil
+				},
+			}
+
+			router, manager := newTaskHandlerTestRouter(t, service)
+			token := taskAuthToken(t, manager, 42)
+
+			response := performTaskRequest(
+				router,
+				http.MethodPut,
+				"/projects/10/tasks/5",
+				token,
+				tt.body,
+			)
+
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d; body: %s",
+					response.Code, http.StatusOK, response.Body.String())
+			}
+
+			var task Task
+			if err := json.Unmarshal(response.Body.Bytes(), &task); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+
+			if task.AssigneeID == nil {
+				if tt.expectedID != nil {
+					t.Fatalf("response assignee_id is nil, want %d",
+						*tt.expectedID)
+				}
+			} else if tt.expectedID == nil ||
+				*task.AssigneeID != *tt.expectedID {
+				t.Fatalf("response assignee_id = %d, expected %v",
+					*task.AssigneeID, tt.expectedID)
+			}
+		})
+	}
+}
+
+func TestTaskHandlerRejectsInvalidAssigneeID(t *testing.T) {
+	service := &mockTaskService{
+		createFunc: func(
+			_ context.Context,
+			_, _ int64,
+			input CreateTaskInput,
+		) (*Task, error) {
+			if input.AssigneeID != nil && *input.AssigneeID <= 0 {
+				return nil, ErrInvalidInput
+			}
+
+			return nil, errors.New("unexpected valid assignee")
+		},
+	}
+	router, manager := newTaskHandlerTestRouter(t, service)
+	token := taskAuthToken(t, manager, 42)
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"zero ID", `{"title":"Test","assignee_id":0}`},
+		{"negative ID", `{"title":"Test","assignee_id":-1}`},
+		{"string ID", `{"title":"Test","assignee_id":"50"}`},
+		{"invalid ID type", `{"title":"Test","assignee_id":true}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			response := performTaskRequest(
+				router,
+				http.MethodPost,
+				"/projects/10/tasks",
+				token,
+				tt.body,
+			)
+
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d; body: %s",
+					response.Code, http.StatusBadRequest,
+					response.Body.String())
+			}
+		})
+	}
+}

@@ -108,6 +108,7 @@ func newTaskIntegrationPool(t *testing.T) *pgxpool.Pool {
 			last_name VARCHAR(100) NOT NULL,
 			email VARCHAR(255) NOT NULL UNIQUE,
 			password_hash VARCHAR(255) NOT NULL,
+			email_verified_at TIMESTAMPTZ,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
@@ -126,6 +127,7 @@ func newTaskIntegrationPool(t *testing.T) *pgxpool.Pool {
 		CREATE TABLE tasks (
 			id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
 			project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+			assignee_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
 			title VARCHAR(200) NOT NULL,
 			description TEXT,
 			status VARCHAR(20) NOT NULL DEFAULT 'todo',
@@ -140,6 +142,8 @@ func newTaskIntegrationPool(t *testing.T) *pgxpool.Pool {
 			CONSTRAINT tasks_valid_priority
 				CHECK (priority IN ('low', 'medium', 'high'))
 		);
+
+		CREATE INDEX idx_tasks_assignee_id ON tasks(assignee_id);
 
 		CREATE INDEX idx_tasks_project_created
 			ON tasks(project_id, created_at DESC, id DESC);
@@ -182,6 +186,23 @@ func createTaskTestUser(t *testing.T, pool *pgxpool.Pool) int64 {
 	}
 
 	return userID
+}
+
+func verifyTaskTestUser(t *testing.T, pool *pgxpool.Pool, userID int64) {
+	t.Helper()
+
+	_, err := pool.Exec(
+		context.Background(),
+		`
+			UPDATE users
+			SET email_verified_at = NOW()
+			WHERE id = $1
+		`,
+		userID,
+	)
+	if err != nil {
+		t.Fatalf("verify task test user: %v", err)
+	}
 }
 
 func createTaskTestProject(
@@ -593,5 +614,240 @@ func TestRepositoryDeleteAndOwnership(t *testing.T) {
 
 	if deleted {
 		t.Fatal("expected false when deleting a missing task")
+	}
+}
+
+func TestRepositoryCreateWithVerifiedAssignee(t *testing.T) {
+	pool := newTaskIntegrationPool(t)
+	repo := NewRepository(pool)
+
+	ctx := context.Background()
+	ownerID := createTaskTestUser(t, pool)
+	verifiedAssigneeID := createTaskTestUser(t, pool)
+	unverifiedUserID := createTaskTestUser(t, pool)
+	nonexistentUserID := int64(999999)
+
+	verifyTaskTestUser(t, pool, verifiedAssigneeID)
+
+	tests := []struct {
+		name     string
+		userID   int64
+		expected bool
+	}{
+		{
+			name:     "verified user",
+			userID:   verifiedAssigneeID,
+			expected: true,
+		},
+		{
+			name:     "unverified user",
+			userID:   unverifiedUserID,
+			expected: false,
+		},
+		{
+			name:     "nonexistent user",
+			userID:   nonexistentUserID,
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := repo.IsAssigneeAssignable(ctx, tt.userID)
+			if err != nil {
+				t.Fatalf("check assignee eligibility: %v", err)
+			}
+
+			if got != tt.expected {
+				t.Errorf("assignable = %v, want %v", got, tt.expected)
+			}
+		})
+	}
+
+	projectID := createTaskTestProject(t, pool, ownerID)
+
+	task := &Task{
+		ProjectID:  projectID,
+		AssigneeID: &verifiedAssigneeID,
+		Title:      "Assigned Task",
+		Status:     TaskStatusTodo,
+		Priority:   TaskPriorityMedium,
+	}
+
+	if err := repo.Create(ctx, task, ownerID); err != nil {
+		t.Fatalf("create task with verified assignee: %v", err)
+	}
+
+	if task.AssigneeID == nil || *task.AssigneeID != verifiedAssigneeID {
+		t.Fatalf("assignee ID = %v, want %d", task.AssigneeID, verifiedAssigneeID)
+	}
+
+	got, err := repo.GetByIDAndProjectAndOwner(
+		ctx,
+		task.ID,
+		projectID,
+		ownerID,
+	)
+	if err != nil {
+		t.Fatalf("get assigned task: %v", err)
+	}
+
+	if got.AssigneeID == nil || *got.AssigneeID != verifiedAssigneeID {
+		t.Errorf("retrieved assignee ID = %v, want %d", got.AssigneeID, verifiedAssigneeID)
+	}
+
+	listed, err := repo.ListByProjectAndOwner(ctx, projectID, ownerID, 20, 0)
+	if err != nil {
+		t.Fatalf("list assigned tasks: %v", err)
+	}
+
+	if len(listed) != 1 {
+		t.Fatalf("listed tasks = %d, want 1", len(listed))
+	}
+
+	if listed[0].AssigneeID == nil || *listed[0].AssigneeID != verifiedAssigneeID {
+		t.Errorf("listed assignee ID = %v, want %d", listed[0].AssigneeID, verifiedAssigneeID)
+	}
+}
+
+func TestRepositoryCreateRejectsUnverifiedAssignee(t *testing.T) {
+	pool := newTaskIntegrationPool(t)
+	repo := NewRepository(pool)
+
+	ctx := context.Background()
+	ownerID := createTaskTestUser(t, pool)
+	unverifiedAssigneeID := createTaskTestUser(t, pool)
+	projectID := createTaskTestProject(t, pool, ownerID)
+
+	task := &Task{
+		ProjectID:  projectID,
+		AssigneeID: &unverifiedAssigneeID,
+		Title:      "Invalid Assignment",
+		Status:     TaskStatusTodo,
+		Priority:   TaskPriorityMedium,
+	}
+
+	err := repo.Create(ctx, task, ownerID)
+	if !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("create with unverified assignee error = %v, want pgx.ErrNoRows", err)
+	}
+}
+
+func TestRepositoryUpdateAssignee(t *testing.T) {
+	pool := newTaskIntegrationPool(t)
+	repo := NewRepository(pool)
+
+	ctx := context.Background()
+	ownerID := createTaskTestUser(t, pool)
+	firstAssigneeID := createTaskTestUser(t, pool)
+	secondAssigneeID := createTaskTestUser(t, pool)
+
+	verifyTaskTestUser(t, pool, firstAssigneeID)
+	verifyTaskTestUser(t, pool, secondAssigneeID)
+
+	projectID := createTaskTestProject(t, pool, ownerID)
+
+	task := &Task{
+		ProjectID: projectID,
+		Title:     "Assignment Lifecycle",
+		Status:    TaskStatusTodo,
+		Priority:  TaskPriorityMedium,
+	}
+
+	if err := repo.Create(ctx, task, ownerID); err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+
+	assertAssignee := func(want *int64) {
+		t.Helper()
+
+		got, err := repo.GetByIDAndProjectAndOwner(
+			ctx,
+			task.ID,
+			projectID,
+			ownerID,
+		)
+		if err != nil {
+			t.Fatalf("get task: %v", err)
+		}
+
+		if want == nil {
+			if got.AssigneeID != nil {
+				t.Fatalf("assignee ID = %d, want nil", *got.AssigneeID)
+			}
+			return
+		}
+
+		if got.AssigneeID == nil || *got.AssigneeID != *want {
+			t.Fatalf("assignee ID = %v, want %d", got.AssigneeID, *want)
+		}
+	}
+
+	// Assign the first user.
+	task.AssigneeID = &firstAssigneeID
+
+	if err := repo.Update(ctx, task, ownerID); err != nil {
+		t.Fatalf("assign first user: %v", err)
+	}
+	assertAssignee(&firstAssigneeID)
+
+	// Reassign to another verified user.
+	task.AssigneeID = &secondAssigneeID
+
+	if err := repo.Update(ctx, task, ownerID); err != nil {
+		t.Fatalf("reassign task: %v", err)
+	}
+	assertAssignee(&secondAssigneeID)
+
+	// Clear the assignment.
+	task.AssigneeID = nil
+
+	if err := repo.Update(ctx, task, ownerID); err != nil {
+		t.Fatalf("clear assignment: %v", err)
+	}
+	assertAssignee(nil)
+}
+
+func TestRepositoryDeletingAssigneeSetsNull(t *testing.T) {
+	pool := newTaskIntegrationPool(t)
+	repo := NewRepository(pool)
+
+	ctx := context.Background()
+	ownerID := createTaskTestUser(t, pool)
+	assigneeID := createTaskTestUser(t, pool)
+
+	verifyTaskTestUser(t, pool, assigneeID)
+
+	projectID := createTaskTestProject(t, pool, ownerID)
+
+	task := &Task{
+		ProjectID:  projectID,
+		AssigneeID: &assigneeID,
+		Title:      "Task With Assignee",
+		Status:     TaskStatusTodo,
+		Priority:   TaskPriorityMedium,
+	}
+
+	if err := repo.Create(ctx, task, ownerID); err != nil {
+		t.Fatalf("create assigned task: %v", err)
+	}
+
+	_, err := pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, assigneeID)
+	if err != nil {
+		t.Fatalf("delete assignee: %v", err)
+	}
+
+	got, err := repo.GetByIDAndProjectAndOwner(
+		ctx,
+		task.ID,
+		projectID,
+		ownerID,
+	)
+	if err != nil {
+		t.Fatalf("get task after deleting assignee: %v", err)
+	}
+
+	if got.AssigneeID != nil {
+		t.Fatalf("assignee ID = %d, want nil after user deletion", *got.AssigneeID)
 	}
 }
