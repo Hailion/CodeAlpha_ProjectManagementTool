@@ -43,24 +43,37 @@ func (r *Repository) Create(
 		return fmt.Errorf("create project: %w", err)
 	}
 
+	created.Role = RoleOwner
+	created.MemberCount = 1
+
 	*project = *created
 
 	return nil
 }
 
-func (r *Repository) ListByOwner(
+func (r *Repository) ListForUser(
 	ctx context.Context,
-	ownerID int64,
+	userID int64,
 ) ([]Project, error) {
 	query := `
-        SELECT id, owner_id, name, description,
-               created_at, updated_at
-        FROM projects
-        WHERE owner_id = $1
-        ORDER BY created_at DESC, id DESC
+        SELECT p.id, p.owner_id, p.name, p.description,
+               p.created_at, p.updated_at,
+               CASE WHEN p.owner_id = $1 THEN 'owner' ELSE 'member' END AS role,
+               (SELECT COUNT(*)
+                FROM project_members pm_count
+                WHERE pm_count.project_id = p.id) + 1 AS member_count
+        FROM projects p
+        WHERE p.owner_id = $1
+           OR EXISTS (
+               SELECT 1
+               FROM project_members pm
+               WHERE pm.project_id = p.id
+                 AND pm.user_id = $1
+           )
+        ORDER BY p.created_at DESC, p.id DESC
     `
 
-	rows, err := r.db.Query(ctx, query, ownerID)
+	rows, err := r.db.Query(ctx, query, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list projects: %w", err)
 	}
@@ -69,7 +82,7 @@ func (r *Repository) ListByOwner(
 	projects := make([]Project, 0)
 
 	for rows.Next() {
-		project, err := scanProject(rows)
+		project, err := scanProjectWithAccess(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan project: %w", err)
 		}
@@ -84,21 +97,33 @@ func (r *Repository) ListByOwner(
 	return projects, nil
 }
 
-func (r *Repository) GetByIDAndOwner(
+func (r *Repository) GetByIDForUser(
 	ctx context.Context,
 	projectID int64,
-	ownerID int64,
+	userID int64,
 ) (*Project, error) {
 	query := `
-        SELECT id, owner_id, name, description,
-               created_at, updated_at
-        FROM projects
-        WHERE id = $1
-          AND owner_id = $2
+        SELECT p.id, p.owner_id, p.name, p.description,
+               p.created_at, p.updated_at,
+               CASE WHEN p.owner_id = $2 THEN 'owner' ELSE 'member' END AS role,
+               (SELECT COUNT(*)
+                FROM project_members pm_count
+                WHERE pm_count.project_id = p.id) + 1 AS member_count
+        FROM projects p
+        WHERE p.id = $1
+          AND (
+              p.owner_id = $2
+              OR EXISTS (
+                  SELECT 1
+                  FROM project_members pm
+                  WHERE pm.project_id = p.id
+                    AND pm.user_id = $2
+              )
+          )
     `
 
-	project, err := scanProject(
-		r.db.QueryRow(ctx, query, projectID, ownerID),
+	project, err := scanProjectWithAccess(
+		r.db.QueryRow(ctx, query, projectID, userID),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get project: %w", err)
@@ -167,6 +192,31 @@ func scanProject(row pgx.Row) (*Project, error) {
 		&description,
 		&project.CreatedAt,
 		&project.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if description.Valid {
+		project.Description = &description.String
+	}
+
+	return project, nil
+}
+
+func scanProjectWithAccess(row pgx.Row) (*Project, error) {
+	project := &Project{}
+	var description pgtype.Text
+
+	err := row.Scan(
+		&project.ID,
+		&project.OwnerID,
+		&project.Name,
+		&description,
+		&project.CreatedAt,
+		&project.UpdatedAt,
+		&project.Role,
+		&project.MemberCount,
 	)
 	if err != nil {
 		return nil, err

@@ -17,7 +17,7 @@ const maxProjectBodyBytes = 16 << 10
 
 type ProjectService interface {
 	Create(ctx context.Context, ownerID int64, name string, description *string) (*Project, error)
-	ListByOwner(ctx context.Context, ownerID int64) ([]Project, error)
+	ListForUser(ctx context.Context, userID int64) ([]Project, error)
 	GetByID(ctx context.Context, projectID, ownerID int64) (*Project, error)
 	Update(ctx context.Context, projectID, ownerID int64, name string, description *string) (*Project, error)
 	Delete(ctx context.Context, projectID, ownerID int64) error
@@ -67,7 +67,7 @@ func (h *Handler) List(c *gin.Context) {
 		return
 	}
 
-	projects, err := h.service.ListByOwner(c.Request.Context(), ownerID)
+	projects, err := h.service.ListForUser(c.Request.Context(), ownerID)
 	if err != nil {
 		handleProjectError(c, err)
 		return

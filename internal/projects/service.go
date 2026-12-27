@@ -22,8 +22,8 @@ var (
 
 type ProjectRepository interface {
 	Create(ctx context.Context, project *Project) error
-	ListByOwner(ctx context.Context, ownerID int64) ([]Project, error)
-	GetByIDAndOwner(ctx context.Context, projectID, ownerID int64) (*Project, error)
+	ListForUser(ctx context.Context, userID int64) ([]Project, error)
+	GetByIDForUser(ctx context.Context, projectID, userID int64) (*Project, error)
 	Update(ctx context.Context, project *Project) error
 	Delete(ctx context.Context, projectID, ownerID int64) (bool, error)
 }
@@ -64,15 +64,15 @@ func (s *Service) Create(
 	return project, nil
 }
 
-func (s *Service) ListByOwner(
+func (s *Service) ListForUser(
 	ctx context.Context,
-	ownerID int64,
+	userID int64,
 ) ([]Project, error) {
-	if ownerID <= 0 {
-		return nil, fmt.Errorf("%w: invalid owner ID", ErrInvalidInput)
+	if userID <= 0 {
+		return nil, fmt.Errorf("%w: invalid user ID", ErrInvalidInput)
 	}
 
-	projects, err := s.repo.ListByOwner(ctx, ownerID)
+	projects, err := s.repo.ListForUser(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list projects: %w", err)
 	}
@@ -83,13 +83,13 @@ func (s *Service) ListByOwner(
 func (s *Service) GetByID(
 	ctx context.Context,
 	projectID int64,
-	ownerID int64,
+	userID int64,
 ) (*Project, error) {
-	if projectID <= 0 || ownerID <= 0 {
-		return nil, fmt.Errorf("%w: invalid project or owner ID", ErrInvalidInput)
+	if projectID <= 0 || userID <= 0 {
+		return nil, fmt.Errorf("%w: invalid project or user ID", ErrInvalidInput)
 	}
 
-	project, err := s.repo.GetByIDAndOwner(ctx, projectID, ownerID)
+	project, err := s.repo.GetByIDForUser(ctx, projectID, userID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrProjectNotFound
 	}
