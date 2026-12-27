@@ -143,7 +143,10 @@ func (r *Repository) Update(
             updated_at = NOW()
         WHERE id = $1
           AND owner_id = $2
-        RETURNING updated_at
+        RETURNING updated_at,
+                  (SELECT COUNT(*)
+                   FROM project_members pm
+                   WHERE pm.project_id = projects.id) + 1
     `
 
 	err := r.db.QueryRow(
@@ -153,11 +156,13 @@ func (r *Repository) Update(
 		project.OwnerID,
 		project.Name,
 		project.Description,
-	).Scan(&project.UpdatedAt)
+	).Scan(&project.UpdatedAt, &project.MemberCount)
 
 	if err != nil {
 		return fmt.Errorf("update project: %w", err)
 	}
+
+	project.Role = RoleOwner
 
 	return nil
 }
