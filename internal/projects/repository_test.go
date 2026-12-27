@@ -124,6 +124,15 @@ func newProjectIntegrationPool(t *testing.T) *pgxpool.Pool {
 		);
 
 		CREATE INDEX idx_projects_owner_id ON projects(owner_id);
+
+		CREATE TABLE project_members (
+			project_id BIGINT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (project_id, user_id)
+		);
+
+		CREATE INDEX idx_project_members_user_id ON project_members(user_id);
 	`)
 	if err != nil {
 		t.Fatalf("create isolated project test tables: %v", err)
@@ -165,7 +174,7 @@ func createProjectTestUser(t *testing.T, pool *pgxpool.Pool) int64 {
 	return userID
 }
 
-func TestRepositoryCreateAndGetByIDAndOwner(t *testing.T) {
+func TestRepositoryCreateAndGetByID(t *testing.T) {
 	pool := newProjectIntegrationPool(t)
 	repo := NewRepository(pool)
 
@@ -200,7 +209,7 @@ func TestRepositoryCreateAndGetByIDAndOwner(t *testing.T) {
 		t.Fatal("expected database timestamps to be populated")
 	}
 
-	got, err := repo.GetByIDAndOwner(ctx, project.ID, ownerID)
+	got, err := repo.GetByIDForUser(ctx, project.ID, ownerID)
 	if err != nil {
 		t.Fatalf("get project: %v", err)
 	}
@@ -230,7 +239,7 @@ func TestRepositoryCreateWithNilDescription(t *testing.T) {
 		t.Fatalf("create project: %v", err)
 	}
 
-	got, err := repo.GetByIDAndOwner(ctx, project.ID, ownerID)
+	got, err := repo.GetByIDForUser(ctx, project.ID, ownerID)
 	if err != nil {
 		t.Fatalf("get project: %v", err)
 	}
@@ -240,7 +249,7 @@ func TestRepositoryCreateWithNilDescription(t *testing.T) {
 	}
 }
 
-func TestRepositoryListByOwner(t *testing.T) {
+func TestRepositoryListForOwner(t *testing.T) {
 	pool := newProjectIntegrationPool(t)
 	repo := NewRepository(pool)
 
@@ -260,7 +269,7 @@ func TestRepositoryListByOwner(t *testing.T) {
 		}
 	}
 
-	got, err := repo.ListByOwner(ctx, ownerID)
+	got, err := repo.ListForUser(ctx, ownerID)
 	if err != nil {
 		t.Fatalf("list projects: %v", err)
 	}
@@ -302,7 +311,7 @@ func TestRepositoryPreventsCrossOwnerAccess(t *testing.T) {
 	}
 
 	// Another owner must not retrieve this project.
-	_, err := repo.GetByIDAndOwner(ctx, project.ID, otherOwnerID)
+	_, err := repo.GetByIDForUser(ctx, project.ID, otherOwnerID)
 	if !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("expected pgx.ErrNoRows for cross-owner read, got %v", err)
 	}
@@ -321,7 +330,7 @@ func TestRepositoryPreventsCrossOwnerAccess(t *testing.T) {
 	}
 
 	// Verify the original project was not modified.
-	unchanged, err := repo.GetByIDAndOwner(ctx, project.ID, ownerID)
+	unchanged, err := repo.GetByIDForUser(ctx, project.ID, ownerID)
 	if err != nil {
 		t.Fatalf("get original project: %v", err)
 	}
@@ -345,7 +354,7 @@ func TestRepositoryPreventsCrossOwnerAccess(t *testing.T) {
 	}
 
 	// Confirm the project still exists for its actual owner.
-	stillExists, err := repo.GetByIDAndOwner(ctx, project.ID, ownerID)
+	stillExists, err := repo.GetByIDForUser(ctx, project.ID, ownerID)
 	if err != nil {
 		t.Fatalf("project should still exist for its owner: %v", err)
 	}
@@ -386,7 +395,7 @@ func TestRepositoryUpdateAndDeleteByOwner(t *testing.T) {
 		t.Error("updated_at moved backwards")
 	}
 
-	got, err := repo.GetByIDAndOwner(ctx, project.ID, ownerID)
+	got, err := repo.GetByIDForUser(ctx, project.ID, ownerID)
 	if err != nil {
 		t.Fatalf("get updated project: %v", err)
 	}
@@ -408,7 +417,7 @@ func TestRepositoryUpdateAndDeleteByOwner(t *testing.T) {
 		t.Fatal("expected owner to delete their project")
 	}
 
-	_, err = repo.GetByIDAndOwner(ctx, project.ID, ownerID)
+	_, err = repo.GetByIDForUser(ctx, project.ID, ownerID)
 	if !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("expected pgx.ErrNoRows after deletion, got %v", err)
 	}
