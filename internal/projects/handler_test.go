@@ -16,6 +16,15 @@ import (
 func newProjectTestRouter(t *testing.T) (*gin.Engine, *auth.TokenManager) {
 	t.Helper()
 
+	router, manager, _ := newProjectTestRouterWithRepository(t)
+	return router, manager
+}
+
+func newProjectTestRouterWithRepository(
+	t *testing.T,
+) (*gin.Engine, *auth.TokenManager, *mockProjectRepository) {
+	t.Helper()
+
 	gin.SetMode(gin.TestMode)
 
 	tokenManager, err := auth.NewTokenManager(
@@ -27,7 +36,8 @@ func newProjectTestRouter(t *testing.T) (*gin.Engine, *auth.TokenManager) {
 		t.Fatalf("create token manager: %v", err)
 	}
 
-	service := NewService(newMockProjectRepository())
+	repo := newMockProjectRepository()
+	service := NewService(repo)
 	handler := NewHandler(service)
 
 	router := gin.New()
@@ -40,7 +50,7 @@ func newProjectTestRouter(t *testing.T) (*gin.Engine, *auth.TokenManager) {
 	protected.PUT("/projects/:id", handler.Update)
 	protected.DELETE("/projects/:id", handler.Delete)
 
-	return router, tokenManager
+	return router, tokenManager, repo
 }
 
 func projectAuthToken(t *testing.T, manager *auth.TokenManager, userID int64) string {
@@ -127,6 +137,14 @@ func TestProjectHandlerCreateUsesAuthenticatedOwner(t *testing.T) {
 
 	if project.OwnerID != 42 {
 		t.Errorf("owner_id = %d, want 42", project.OwnerID)
+	}
+
+	if project.Role != RoleOwner {
+		t.Errorf("role = %q, want %q", project.Role, RoleOwner)
+	}
+
+	if project.MemberCount != 1 {
+		t.Errorf("member_count = %d, want 1", project.MemberCount)
 	}
 }
 
@@ -274,6 +292,198 @@ func TestProjectHandlerPreventsCrossOwnerAccess(t *testing.T) {
 		t.Fatalf("cross-owner status = %d, want %d",
 			response.Code, http.StatusNotFound)
 	}
+
+	var body map[string]string
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode not-found response: %v", err)
+	}
+
+	if body["error"] != "project not found" {
+		t.Errorf("error = %q, want %q", body["error"], "project not found")
+	}
+}
+
+func TestProjectHandlerMemberCanListAndGetProject(t *testing.T) {
+	router, manager, repo := newProjectTestRouterWithRepository(t)
+
+	ownerToken := projectAuthToken(t, manager, 1)
+	memberToken := projectAuthToken(t, manager, 2)
+	otherMemberToken := projectAuthToken(t, manager, 3)
+	unrelatedToken := projectAuthToken(t, manager, 99)
+
+	created := performProjectRequest(
+		router,
+		http.MethodPost,
+		"/projects",
+		ownerToken,
+		`{"name":"Shared Project"}`,
+	)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create status = %d; body: %s",
+			created.Code, created.Body.String())
+	}
+
+	var project Project
+	if err := json.Unmarshal(created.Body.Bytes(), &project); err != nil {
+		t.Fatalf("decode created project: %v", err)
+	}
+
+	repo.addMember(project.ID, 2)
+	repo.addMember(project.ID, 3)
+
+	path := "/projects/" + jsonNumber(project.ID)
+
+	t.Run("member get", func(t *testing.T) {
+		response := performProjectRequest(router, http.MethodGet, path, memberToken, "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d; body: %s",
+				response.Code, http.StatusOK, response.Body.String())
+		}
+
+		var got Project
+		if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+
+		if got.ID != project.ID || got.OwnerID != 1 {
+			t.Errorf("unexpected project identity: %+v", got)
+		}
+
+		if got.Role != RoleMember {
+			t.Errorf("role = %q, want %q", got.Role, RoleMember)
+		}
+
+		if got.MemberCount != 3 {
+			t.Errorf("member_count = %d, want 3", got.MemberCount)
+		}
+	})
+
+	t.Run("member list", func(t *testing.T) {
+		response := performProjectRequest(router, http.MethodGet, "/projects", otherMemberToken, "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d; body: %s",
+				response.Code, http.StatusOK, response.Body.String())
+		}
+
+		var body struct {
+			Projects []Project `json:"projects"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+
+		if len(body.Projects) != 1 {
+			t.Fatalf("got %d projects, want 1", len(body.Projects))
+		}
+
+		listed := body.Projects[0]
+		if listed.ID != project.ID || listed.Role != RoleMember || listed.MemberCount != 3 {
+			t.Errorf("unexpected listed project: %+v", listed)
+		}
+	})
+
+	t.Run("owner list and get include owner role", func(t *testing.T) {
+		listed := performProjectRequest(router, http.MethodGet, "/projects", ownerToken, "")
+		if listed.Code != http.StatusOK {
+			t.Fatalf("list status = %d", listed.Code)
+		}
+
+		var body struct {
+			Projects []Project `json:"projects"`
+		}
+		if err := json.Unmarshal(listed.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode list: %v", err)
+		}
+
+		if len(body.Projects) != 1 {
+			t.Fatalf("got %d projects, want 1", len(body.Projects))
+		}
+
+		if body.Projects[0].Role != RoleOwner || body.Projects[0].MemberCount != 3 {
+			t.Errorf("unexpected owner list item: %+v", body.Projects[0])
+		}
+
+		fetched := performProjectRequest(router, http.MethodGet, path, ownerToken, "")
+		if fetched.Code != http.StatusOK {
+			t.Fatalf("get status = %d", fetched.Code)
+		}
+
+		var got Project
+		if err := json.Unmarshal(fetched.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode get: %v", err)
+		}
+
+		if got.Role != RoleOwner || got.MemberCount != 3 {
+			t.Errorf("unexpected owner get: %+v", got)
+		}
+	})
+
+	t.Run("unrelated user get", func(t *testing.T) {
+		response := performProjectRequest(router, http.MethodGet, path, unrelatedToken, "")
+		if response.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want %d; body: %s",
+				response.Code, http.StatusNotFound, response.Body.String())
+		}
+
+		var body map[string]string
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+
+		if body["error"] != "project not found" {
+			t.Errorf("error = %q, want %q", body["error"], "project not found")
+		}
+	})
+
+	t.Run("unrelated user list", func(t *testing.T) {
+		response := performProjectRequest(router, http.MethodGet, "/projects", unrelatedToken, "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
+		}
+
+		var body struct {
+			Projects []Project `json:"projects"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+
+		if body.Projects == nil || len(body.Projects) != 0 {
+			t.Errorf("projects = %v, want empty array", body.Projects)
+		}
+
+		if strings.Contains(response.Body.String(), "Shared Project") {
+			t.Error("list leaked private project data")
+		}
+	})
+
+	t.Run("member cannot update or delete", func(t *testing.T) {
+		update := performProjectRequest(
+			router,
+			http.MethodPut,
+			path,
+			memberToken,
+			`{"name":"Member Update"}`,
+		)
+		if update.Code != http.StatusNotFound {
+			t.Fatalf("member update status = %d, want %d; body: %s",
+				update.Code, http.StatusNotFound, update.Body.String())
+		}
+
+		if repo.projects[project.ID].Name != "Shared Project" {
+			t.Error("member update changed the project")
+		}
+
+		del := performProjectRequest(router, http.MethodDelete, path, memberToken, "")
+		if del.Code != http.StatusNotFound {
+			t.Fatalf("member delete status = %d, want %d; body: %s",
+				del.Code, http.StatusNotFound, del.Body.String())
+		}
+
+		if _, exists := repo.projects[project.ID]; !exists {
+			t.Fatal("member delete removed the project")
+		}
+	})
 }
 
 func TestProjectHandlerCRUD(t *testing.T) {
@@ -332,6 +542,11 @@ func TestProjectHandlerCRUD(t *testing.T) {
 	if updatedProject.Name != "Updated Project" {
 		t.Errorf("updated name = %q, want %q",
 			updatedProject.Name, "Updated Project")
+	}
+
+	if updatedProject.Role != RoleOwner || updatedProject.MemberCount != 1 {
+		t.Errorf("updated project role = %q, member_count = %d, want owner 1",
+			updatedProject.Role, updatedProject.MemberCount)
 	}
 
 	deleted := performProjectRequest(
