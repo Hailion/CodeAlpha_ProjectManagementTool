@@ -76,6 +76,7 @@ func run() error {
 	projectRepository := projects.NewRepository(db)
 	projectService := projects.NewService(projectRepository)
 	projectHandler := projects.NewHandler(projectService)
+	invitationHandler := projects.NewInvitationHandler(projectService, userRepository)
 
 	taskRepository := tasks.NewRepository(db)
 	taskService := tasks.NewService(taskRepository)
@@ -156,6 +157,16 @@ func run() error {
 	projectRoutes.GET("/:id", projectHandler.Get)
 	projectRoutes.PUT("/:id", projectHandler.Update)
 	projectRoutes.DELETE("/:id", projectHandler.Delete)
+
+	// Project invitation routes for owners
+	projectRoutes.POST("/:id/invitations", invitationHandler.Create)
+	projectRoutes.GET("/:id/invitations", invitationHandler.ListByProject)
+	projectRoutes.DELETE("/:id/invitations/:invitationId", invitationHandler.Revoke)
+
+	// Invitation routes for invited users
+	authenticated.GET("/invitations", invitationHandler.ListReceived)
+	authenticated.POST("/invitations/:invitationId/accept", invitationHandler.Accept)
+	authenticated.POST("/invitations/:invitationId/decline", invitationHandler.Decline)
 
 	// Task routes
 	projectRoutes.POST("/:id/tasks", taskHandler.Create)
