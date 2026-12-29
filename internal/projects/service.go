@@ -26,6 +26,13 @@ type ProjectRepository interface {
 	GetByIDForUser(ctx context.Context, projectID, userID int64) (*Project, error)
 	Update(ctx context.Context, project *Project) error
 	Delete(ctx context.Context, projectID, ownerID int64) (bool, error)
+
+	CreateInvitation(ctx context.Context, projectID, ownerID, invitedUserID int64) (*Invitation, error)
+	ListInvitationsByProject(ctx context.Context, projectID, ownerID int64) ([]Invitation, error)
+	ListInvitationsForUser(ctx context.Context, userID int64) ([]Invitation, error)
+	RevokeInvitation(ctx context.Context, invitationID, projectID, ownerID int64) (*Invitation, error)
+	AcceptInvitation(ctx context.Context, invitationID, userID int64) (*Invitation, error)
+	DeclineInvitation(ctx context.Context, invitationID, userID int64) (*Invitation, error)
 }
 
 type Service struct {
