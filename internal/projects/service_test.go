@@ -9,17 +9,22 @@ import (
 )
 
 type mockProjectRepository struct {
-	projects map[int64]*Project
-	members  map[int64]map[int64]bool
-	nextID   int64
-	err      error
+	projects         map[int64]*Project
+	members          map[int64]map[int64]bool
+	nextID           int64
+	err              error
+	invitations      map[int64]*Invitation
+	nextInvitationID int64
+	invitationErr    error
 }
 
 func newMockProjectRepository() *mockProjectRepository {
 	return &mockProjectRepository{
-		projects: make(map[int64]*Project),
-		members:  make(map[int64]map[int64]bool),
-		nextID:   1,
+		projects:         make(map[int64]*Project),
+		members:          make(map[int64]map[int64]bool),
+		nextID:           1,
+		invitations:      make(map[int64]*Invitation),
+		nextInvitationID: 1,
 	}
 }
 
